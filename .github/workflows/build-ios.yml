@@ -1,0 +1,325 @@
+name: Build iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build mode (full builds shaderc/spirv-cross/mobileglues + .tipa; ui-only builds shell + shims only)"
+        type: choice
+        default: full
+        options:
+          - full
+          - ui-only
+      runner:
+        description: "macOS runner label (cross-compiles iOS arm64 on both Intel and Apple Silicon)"
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+      shaderc_ref:
+        description: "google/shaderc tag or branch"
+        type: string
+        default: v2026.4
+  push:
+    branches: [main]
+    paths:
+      - "Native/**"
+      - "Scripts/**"
+      - ".github/workflows/build-ios.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Native/**"
+      - "Scripts/**"
+      - "tests/**"
+      - ".github/workflows/build-ios.yml"
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  verify-tests:
+    name: Unit tests & JDK 25 shims
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (verify both shim emitters)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Run Python unit tests, bash syntax & JDK 25 -Xverify:all
+        run: |
+          bash -n Scripts/build_missing_natives.sh
+          bash -n Scripts/build_lwjgl_vma.sh
+          python3 -m py_compile build.py Native/build.py Native/make_shims.py Scripts/setup_luros.py tests/test_build.py
+          python3 -m unittest discover -s tests -v
+          python3 Native/make_shims.py -o /tmp/shims-javac.jar
+          python3 Native/make_shims.py --pure-python -o /tmp/shims-py.jar
+          cat <<'EOF' > /tmp/VerifyShims.java
+          import ca.weblite.objc.*;
+          import com.mojang.text2speech.*;
+          public class VerifyShims {
+            public static void main(String[] args) {
+              Client c = Client.getInstance();
+              Proxy p = c.sendProxy("NSObject", "alloc");
+              if (p.sendProxy("init") != p) throw new AssertionError("sendProxy");
+              if (p.send("foo", 1, "a") != null) throw new AssertionError("send");
+              if (p.sendRaw("bar") != null) throw new AssertionError("sendRaw");
+              if (p.sendInt("baz") != 0) throw new AssertionError("sendInt");
+              Narrator n = Narrator.getNarrator();
+              n.say("hi", true);
+              n.say("hi", false, 1.0f);
+              n.clear();
+              n.destroy();
+              if (n.active()) throw new AssertionError("active");
+              if (OperatingSystem.values().length != 4) throw new AssertionError("os");
+              if (OperatingSystem.valueOf("UNSUPPORTED") != OperatingSystem.UNSUPPORTED) throw new AssertionError("unsupported");
+              if (new Narrator.InitializeException("x").getMessage() == null) throw new AssertionError("ex");
+              System.out.println("Shims OK: os=" + OperatingSystem.get());
+            }
+          }
+          EOF
+          javac -cp /tmp/shims-javac.jar -d /tmp /tmp/VerifyShims.java
+          java -Xverify:all -cp /tmp:/tmp/shims-javac.jar VerifyShims
+          java -Xverify:all -cp /tmp:/tmp/shims-py.jar VerifyShims
+
+  compile-objc:
+    name: Compile Obj-C iOS arm64 (UI-only)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Procursus ldid (prebuilt)
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            ARCH="$(uname -m)"
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Compile UI-only .tipa (TrollStore & Sandboxed)
+        run: |
+          mkdir -p dist
+          set +e
+          (
+            set -e
+            python3 Native/build.py --trollstore --ui-only --format tipa -o dist/DroidDirect-Native-trollstore-uionly.tipa
+            python3 Native/build.py --sandboxed --ui-only --format tipa -o dist/DroidDirect-Native-sandboxed-uionly.tipa
+          ) > /tmp/compile.log 2>&1
+          RC=$?
+          cat /tmp/compile.log
+          if [ "$RC" -ne 0 ]; then
+            grep -E "error:|undefined symbol|ld:|Traceback|Error:" /tmp/compile.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/compile.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit "$RC"
+          fi
+          set -e
+          lipo -info Native/build/DroidDirect.app/DroidDirect
+          otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
+          nm -gU Native/build/DroidDirect.app/DroidDirect > /tmp/dd-syms.txt
+          grep -qE " _main$" /tmp/dd-syms.txt
+          ldid -e Native/build/DroidDirect.app/DroidDirect
+
+      - name: Upload UI-only artifacts (when mode == ui-only)
+        if: ${{ inputs.mode == 'ui-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: droiddirect-native-ios-ui-only
+          path: dist/*
+          if-no-files-found: error
+
+  build-natives:
+    name: Build native (${{ matrix.target }})
+    if: ${{ inputs.mode != 'ui-only' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [shaderc, spirv-cross, mobileglues]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ${{ matrix.target }}
+        id: nat-cache
+        uses: actions/cache@v4
+        with:
+          path: Native/natives-${{ matrix.target }}
+          key: ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
+          restore-keys: |
+            ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-
+
+      - name: Ensure cmake & ninja
+        if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
+        run: |
+          if [ "${{ matrix.target }}" != "mobileglues" ] && [ -n "$(find "Native/natives-${{ matrix.target }}" -name '*.dylib' 2>/dev/null)" ]; then
+            echo "Restored cached dylib via restore-keys; skipping brew."
+            exit 0
+          fi
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+
+      - name: Build ${{ matrix.target }} (iOS arm64)
+        if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
+        env:
+          SHADERC_REF: ${{ inputs.shaderc_ref || 'v2026.4' }}
+        run: |
+          if [ "${{ matrix.target }}" != "mobileglues" ] && [ -n "$(find "Native/natives-${{ matrix.target }}" -name '*.dylib' 2>/dev/null)" ]; then
+            echo "Reusing restored ${{ matrix.target }} dylib."
+            exit 0
+          fi
+          chmod +x Scripts/build_missing_natives.sh
+          set +e
+          Scripts/build_missing_natives.sh "Native/natives-${{ matrix.target }}" --only "${{ matrix.target }}" > /tmp/native.log 2>&1
+          RC=$?
+          tail -n 200 /tmp/native.log
+          if [ "$RC" -ne 0 ]; then
+            grep -iE "error:|fatal:|RuntimeError|undefined symbol|ld:|FAILED:" /tmp/native.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/native.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit "$RC"
+          fi
+
+      - name: Upload ${{ matrix.target }} dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: Native/natives-${{ matrix.target }}/*.dylib
+          retention-days: 1
+          if-no-files-found: error
+
+  build-lwjgl-vma:
+    name: Build native (lwjgl-vma 3.4.3)
+    if: ${{ inputs.mode != 'ui-only' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache lwjgl-vma
+        id: vma-cache
+        uses: actions/cache@v4
+        with:
+          path: Native/natives-vma
+          key: ios-arm64-v2-lwjgl-vma-3.4.3-${{ hashFiles('Scripts/build_lwjgl_vma.sh') }}
+
+      - name: Build liblwjgl_vma.dylib (iOS arm64)
+        if: ${{ steps.vma-cache.outputs.cache-hit != 'true' }}
+        run: |
+          chmod +x Scripts/build_lwjgl_vma.sh
+          set +e
+          Scripts/build_lwjgl_vma.sh Native/natives-vma > /tmp/vma.log 2>&1
+          RC=$?
+          cat /tmp/vma.log
+          if [ "$RC" -ne 0 ]; then
+            tail -n 10 /tmp/vma.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$RC"
+          fi
+
+      - name: Upload lwjgl-vma dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-lwjgl-vma
+          path: Native/natives-vma/*.dylib
+          retention-days: 1
+          if-no-files-found: error
+
+  package-tipa:
+    name: Package full .tipa (Vulkan + MobileGlues)
+    if: ${{ inputs.mode != 'ui-only' }}
+    needs: [verify-tests, compile-objc, build-natives, build-lwjgl-vma]
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Procursus ldid (prebuilt)
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            ARCH="$(uname -m)"
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Download built iOS arm64 natives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: Native/natives
+          merge-multiple: true
+
+      - name: Package Luros natives archive
+        run: |
+          ls -lh Native/natives
+          mkdir -p dist
+          (cd Native/natives && zip -qry "$GITHUB_WORKSPACE/dist/droiddirect-natives-ios-arm64.zip" *.dylib)
+
+      - name: Cache upstream pinned runtimes
+        uses: actions/cache@v4
+        with:
+          path: Native/.cache
+          key: ios-arm64-runtime-cache-v2-${{ hashFiles('Native/runtime_manifest.json') }}
+          restore-keys: |
+            ios-arm64-runtime-cache-v2-
+
+      - name: Build DroidDirect Native (.tipa — TrollStore & Sandboxed)
+        run: |
+          set +e
+          (
+            set -e
+            python3 -u Native/build.py --trollstore --format tipa -o dist/DroidDirect-Native-trollstore.tipa
+            python3 -u Native/build.py --sandboxed --format tipa -o dist/DroidDirect-Native-sandboxed.tipa
+          ) > /tmp/pkg.log 2>&1
+          RC=$?
+          cat /tmp/pkg.log
+          if [ "$RC" -ne 0 ]; then
+            tail -n 10 /tmp/pkg.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$RC"
+          fi
+
+      - name: Inspect final bundle & Frameworks
+        run: |
+          lipo -info Native/build/DroidDirect.app/DroidDirect
+          otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
+          ls -lh Native/build/DroidDirect.app/Frameworks/
+          ls -lh dist/
+
+      - name: Upload full artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: droiddirect-native-ios-full
+          path: dist/*
+          if-no-files-found: error

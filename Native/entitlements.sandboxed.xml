@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Sandboxed TrollStore / Dopamine entitlements (A12+ PPL-safe).
+	     Uses TrollStore's apple-magnifier://enable-jit?bundle-id=... for JIT
+	     and keeps app data in the standard Files.app container. -->
+	<key>application-identifier</key>
+	<string>vn.starling.droiddirect03</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>vn.starling.droiddirect03</string>
+	</array>
+	<key>get-task-allow</key>
+	<true/>
+	<key>com.apple.private.security.container-required</key>
+	<true/>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.private.memorystatus</key>
+	<true/>
+</dict>
+</plist>
