@@ -109,11 +109,11 @@ def download_verified(url: str, dest: Path, sha256: str | None = None, size: int
     part = dest.with_name(dest.name + ".part")
     if part.exists():
         part.unlink()
-    print(f"[fetch] {dest.name} <- {url}")
+    print(f"[fetch] {dest.name} <- {url}", flush=True)
     curl = shutil.which("curl")
     if curl:
         subprocess.run(
-            [curl, "-fSL", "--retry", "3", "--retry-delay", "2", "--connect-timeout", "20", "-o", str(part), url],
+            [curl, "-fsSL", "--retry", "3", "--retry-delay", "2", "--connect-timeout", "20", "-o", str(part), url],
             check=True,
         )
     else:
@@ -388,6 +388,44 @@ def extract_zip_safe(archive: Path, dest: Path) -> None:
                     os.chmod(target, mode & 0o777)
 
 
+def extract_tar_safe(archive: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+    with tarfile.open(archive, "r:*") as tf:
+        for member in tf.getmembers():
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
+            if not name or name == ".":
+                continue
+            rel = _safe_rel_path(name)
+            target = dest / rel
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.issym():
+                link_target = member.linkname
+                if os.path.isabs(link_target):
+                    raise ValueError(f"Unsafe absolute symlink in tar: {member.name} -> {link_target}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                resolved = (target.parent / link_target).resolve()
+                if not str(resolved).startswith(str(dest_resolved)):
+                    raise ValueError(f"Symlink escapes tar extraction directory: {member.name} -> {link_target}")
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(link_target, target)
+            elif member.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                f = tf.extractfile(member)
+                if f is None:
+                    continue
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                with f, target.open("wb") as out:
+                    shutil.copyfileobj(f, out, length=1 << 20)
+                if member.mode & 0o777:
+                    os.chmod(target, (member.mode & 0o777) | 0o200)
+
+
 def stage_jre25(jre_source: Path, dest: Path) -> None:
     if dest.exists():
         shutil.rmtree(dest)
@@ -395,10 +433,24 @@ def stage_jre25(jre_source: Path, dest: Path) -> None:
     if stage_tmp.exists():
         shutil.rmtree(stage_tmp)
 
+    low_name = jre_source.name.lower()
     if jre_source.is_dir():
         shutil.copytree(jre_source, stage_tmp, symlinks=True)
+    elif low_name.endswith((".tar.xz", ".tar.gz", ".tgz", ".txz", ".tar", ".tar.bz2")):
+        extract_tar_safe(jre_source, stage_tmp)
     else:
         extract_zip_safe(jre_source, stage_tmp)
+
+    # GitHub Actions artifact zips (e.g. jre25-ios-aarch64.zip) often wrap one or more .tar.xz archives.
+    if not list(stage_tmp.rglob("libjli.dylib")):
+        nested_tars = sorted(
+            p for p in stage_tmp.rglob("*")
+            if p.is_file() and p.name.lower().endswith((".tar.xz", ".tar.gz", ".tgz", ".txz", ".tar"))
+        )
+        for nt in nested_tars:
+            print(f"[stage] Unpacking nested JRE tarball {nt.name}", flush=True)
+            extract_tar_safe(nt, nt.parent)
+            nt.unlink()
 
     # Locate the directory containing lib/libjli.dylib or lib/jli/libjli.dylib
     jli_hits = list(stage_tmp.rglob("libjli.dylib"))
@@ -598,8 +650,10 @@ def sign_bundle(app_dir: Path, exe_name: str, entitlements_path: Path, no_sign: 
     )
 
     if ldid:
-        print(f"[sign] Signing {len(nested)} nested Mach-O file(s) + main executable with {ldid}")
+        print(f"[sign] Signing {len(nested)} nested Mach-O file(s) + main executable with {ldid}", flush=True)
         for p in nested:
+            if not os.access(p, os.W_OK):
+                os.chmod(p, p.stat().st_mode | 0o200)
             subprocess.run([ldid, "-S", str(p)], check=True)
         subprocess.run([ldid, f"-S{entitlements_path}", str(main_exe)], check=True)
         return "ldid"

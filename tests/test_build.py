@@ -280,6 +280,25 @@ class TestMachOAndPackaging(unittest.TestCase):
                 self.assertIn("CFBundleIcons", pl)
                 self.assertEqual(len(pl["CFBundleDocumentTypes"]), 2)
 
+    def test_stage_jre25_unpacks_zip_wrapped_tar_xz(self):
+        import io, tarfile
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            txz = td_p / "jre25-ios-aarch64.tar.xz"
+            with tarfile.open(txz, "w:xz") as tf:
+                data = b"macho"
+                ti = tarfile.TarInfo("jre25/lib/libjli.dylib")
+                ti.size = len(data)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(data))
+            zp = td_p / "jre25-ios-aarch64.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.write(txz, arcname="jre25-ios-aarch64.tar.xz")
+            dest = td_p / "java-runtime"
+            dd_build.stage_jre25(zp, dest)
+            self.assertEqual((dest / "lib" / "libjli.dylib").read_bytes(), b"macho")
+            self.assertFalse((dest / "jre25-ios-aarch64.tar.xz").exists())
+
     def test_app_icon_and_luros_generator(self):
         icon = NATIVE_DIR / "resources" / "AppIcon.png"
         self.assertTrue(icon.is_file())
