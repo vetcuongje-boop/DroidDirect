@@ -145,9 +145,6 @@ build_mobileglues() {
     MobileGlues-cpp/include/ska
 
   local src="$WORK/mg/MobileGlues-cpp"
-  if grep -q "3rdparty/perfetto" "$src/CMakeLists.txt"; then
-    git -C "$WORK/mg" submodule update --init --depth 1 MobileGlues-cpp/3rdparty/perfetto
-  fi
 
   # Minimal iOS ANGLE Metal ES 3.0 compatibility adjustments (LGPL-2.1-only derivative of MobileGlues).
   python3 - "$src" <<'PY'
@@ -166,6 +163,13 @@ def patch_once(rel: str, old: str, new: str, required: bool = True) -> None:
         return
     p.write_text(text.replace(old, new, 1), encoding="utf-8")
     print(f"    [patch] {rel}")
+
+# 0. Guard config_refresh() against NULL config_file_path when check_path() has not run yet.
+patch_once(
+    "config/config.cpp",
+    "    FILE* file = fopen(config_file_path, \"r\");",
+    "    if (!config_file_path && !check_path()) return 0;\n    FILE* file = fopen(config_file_path, \"r\");",
+)
 
 # 1. Read MG_DIR_PATH/config.json on Apple platforms and default DSA off for ANGLE ES 3.0.
 patch_once(

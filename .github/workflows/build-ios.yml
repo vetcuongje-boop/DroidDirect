@@ -10,6 +10,14 @@ on:
         options:
           - full
           - ui-only
+      runner:
+        description: "macOS runner label (cross-compiles iOS arm64 on both Intel and Apple Silicon)"
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
       shaderc_ref:
         description: "google/shaderc tag or branch"
         type: string
@@ -32,17 +40,19 @@ concurrency:
   group: build-ios-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
 jobs:
-  verify-and-compile:
-    name: Verify tests, shims & Obj-C compile
-    runs-on: macos-15
-    timeout-minutes: 20
+  verify-tests:
+    name: Unit tests & JDK 25 shims
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install ldid
-        run: brew install ldid
 
       - name: Set up JDK 25 (verify both shim emitters)
         uses: actions/setup-java@v4
@@ -50,8 +60,10 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      - name: Run Python unit tests & JDK 25 -Xverify:all shim checks
+      - name: Run Python unit tests, bash syntax & JDK 25 -Xverify:all
         run: |
+          bash -n Scripts/build_missing_natives.sh
+          python3 -m py_compile build.py Native/build.py Native/make_shims.py Scripts/setup_luros.py tests/test_build.py
           python3 -m unittest discover -s tests -v
           python3 Native/make_shims.py -o /tmp/shims-javac.jar
           python3 Native/make_shims.py --pure-python -o /tmp/shims-py.jar
@@ -83,6 +95,17 @@ jobs:
           java -Xverify:all -cp /tmp:/tmp/shims-javac.jar VerifyShims
           java -Xverify:all -cp /tmp:/tmp/shims-py.jar VerifyShims
 
+  compile-objc:
+    name: Compile Obj-C iOS arm64 (UI-only)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: command -v ldid >/dev/null || brew install ldid
+
       - name: Compile UI-only .tipa (TrollStore & Sandboxed)
         run: |
           mkdir -p dist
@@ -105,8 +128,8 @@ jobs:
   build-natives:
     name: Build native (${{ matrix.target }})
     if: ${{ inputs.mode != 'ui-only' }}
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -122,9 +145,11 @@ jobs:
           path: Native/natives-${{ matrix.target }}
           key: ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
 
-      - name: Install cmake & ninja
+      - name: Ensure cmake & ninja
         if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
-        run: brew install cmake ninja
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
 
       - name: Build ${{ matrix.target }} (iOS arm64)
         if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
@@ -145,21 +170,15 @@ jobs:
   package-tipa:
     name: Package full .tipa (Vulkan + MobileGlues)
     if: ${{ inputs.mode != 'ui-only' }}
-    needs: [verify-and-compile, build-natives]
-    runs-on: macos-15
+    needs: [verify-tests, compile-objc, build-natives]
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ldid
-        run: brew install ldid
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "25"
+      - name: Ensure ldid
+        run: command -v ldid >/dev/null || brew install ldid
 
       - name: Download built iOS arm64 natives
         uses: actions/download-artifact@v4
