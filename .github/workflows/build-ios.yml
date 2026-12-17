@@ -103,14 +103,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ldid
-        run: command -v ldid >/dev/null || brew install ldid
+      - name: Install Procursus ldid (prebuilt)
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            ARCH="$(uname -m)"
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Compile UI-only .tipa (TrollStore & Sandboxed)
         run: |
           mkdir -p dist
-          python3 Native/build.py --trollstore --ui-only --format tipa -o dist/DroidDirect-Native-trollstore-uionly.tipa
-          python3 Native/build.py --sandboxed --ui-only --format tipa -o dist/DroidDirect-Native-sandboxed-uionly.tipa
+          set +e
+          (
+            set -e
+            python3 Native/build.py --trollstore --ui-only --format tipa -o dist/DroidDirect-Native-trollstore-uionly.tipa
+            python3 Native/build.py --sandboxed --ui-only --format tipa -o dist/DroidDirect-Native-sandboxed-uionly.tipa
+          ) > /tmp/compile.log 2>&1
+          RC=$?
+          cat /tmp/compile.log
+          if [ "$RC" -ne 0 ]; then
+            grep -E "error:|undefined symbol|ld:|Traceback|Error:" /tmp/compile.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/compile.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit "$RC"
+          fi
+          set -e
           lipo -info Native/build/DroidDirect.app/DroidDirect
           otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
           nm -gU Native/build/DroidDirect.app/DroidDirect > /tmp/dd-syms.txt
@@ -144,10 +167,16 @@ jobs:
         with:
           path: Native/natives-${{ matrix.target }}
           key: ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
+          restore-keys: |
+            ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-
 
       - name: Ensure cmake & ninja
         if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
         run: |
+          if [ "${{ matrix.target }}" != "mobileglues" ] && [ -n "$(find "Native/natives-${{ matrix.target }}" -name '*.dylib' 2>/dev/null)" ]; then
+            echo "Restored cached dylib via restore-keys; skipping brew."
+            exit 0
+          fi
           command -v cmake >/dev/null || brew install cmake
           command -v ninja >/dev/null || brew install ninja
 
@@ -156,8 +185,24 @@ jobs:
         env:
           SHADERC_REF: ${{ inputs.shaderc_ref || 'v2026.4' }}
         run: |
+          if [ "${{ matrix.target }}" != "mobileglues" ] && [ -n "$(find "Native/natives-${{ matrix.target }}" -name '*.dylib' 2>/dev/null)" ]; then
+            echo "Reusing restored ${{ matrix.target }} dylib."
+            exit 0
+          fi
           chmod +x Scripts/build_missing_natives.sh
-          Scripts/build_missing_natives.sh "Native/natives-${{ matrix.target }}" --only "${{ matrix.target }}"
+          set +e
+          Scripts/build_missing_natives.sh "Native/natives-${{ matrix.target }}" --only "${{ matrix.target }}" > /tmp/native.log 2>&1
+          RC=$?
+          tail -n 200 /tmp/native.log
+          if [ "$RC" -ne 0 ]; then
+            grep -iE "error:|fatal:|RuntimeError|undefined symbol|ld:|FAILED:" /tmp/native.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/native.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit "$RC"
+          fi
 
       - name: Upload ${{ matrix.target }} dylib
         uses: actions/upload-artifact@v4
@@ -177,8 +222,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure ldid
-        run: command -v ldid >/dev/null || brew install ldid
+      - name: Install Procursus ldid (prebuilt)
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            ARCH="$(uname -m)"
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Download built iOS arm64 natives
         uses: actions/download-artifact@v4
@@ -199,13 +251,22 @@ jobs:
           path: Native/.cache
           key: ios-arm64-runtime-cache-v2-${{ hashFiles('Native/runtime_manifest.json') }}
 
-      - name: Build DroidDirect Native (.tipa — TrollStore unsandboxed)
+      - name: Build DroidDirect Native (.tipa — TrollStore & Sandboxed)
         run: |
-          python3 Native/build.py --trollstore --format tipa -o dist/DroidDirect-Native-trollstore.tipa
-
-      - name: Build DroidDirect Native (.tipa — Sandboxed TrollStore)
-        run: |
-          python3 Native/build.py --sandboxed --format tipa -o dist/DroidDirect-Native-sandboxed.tipa
+          set +e
+          (
+            set -e
+            python3 Native/build.py --trollstore --format tipa -o dist/DroidDirect-Native-trollstore.tipa
+            python3 Native/build.py --sandboxed --format tipa -o dist/DroidDirect-Native-sandboxed.tipa
+          ) > /tmp/pkg.log 2>&1
+          RC=$?
+          cat /tmp/pkg.log
+          if [ "$RC" -ne 0 ]; then
+            tail -n 25 /tmp/pkg.log | while IFS= read -r line; do
+              echo "::error::PKG: $line"
+            done
+            exit "$RC"
+          fi
 
       - name: Inspect final bundle & Frameworks
         run: |

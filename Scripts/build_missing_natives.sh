@@ -32,7 +32,7 @@ done
 
 SHADERC_REF="${SHADERC_REF:-v2026.4}"
 SPVC_REF="${SPVC_REF:-main}"
-MOBILEGLUES_REF="${MOBILEGLUES_REF:-e341beb88f}"
+MOBILEGLUES_REF="${MOBILEGLUES_REF:-e341beb88fea57e9e4153d36efa0ba1333f77dc0}"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 for tool in cmake ninja git python3 lipo otool nm install_name_tool; do
