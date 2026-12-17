@@ -295,10 +295,78 @@ static DDCrashAnalysis *DDMakeCrash(NSString *code, NSString *title, NSString *s
     return a;
 }
 
+static NSString *DDStripBenignLogLines(NSString *text) {
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    NSMutableArray<NSString *> *kept = [NSMutableArray arrayWithCapacity:lines.count];
+    BOOL inLibDirListing = NO;
+    for (NSString *line in lines) {
+        NSString *trim = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([trim hasPrefix:@"-- Library directory contents --"]) {
+            inLibDirListing = YES;
+            continue;
+        }
+        if (inLibDirListing) {
+            if ([trim hasPrefix:@"-- "] || [trim hasPrefix:@"Stacktrace:"] || [trim hasPrefix:@"---- "]) {
+                inLibDirListing = NO;
+            } else {
+                continue;
+            }
+        }
+        // MC 26.3's crash dump lists every bundled dylib/framework with these benign suffixes.
+        if ([trim hasSuffix:@": unknown type"] || [trim hasSuffix:@": not a file"]) {
+            continue;
+        }
+        [kept addObject:line];
+    }
+    return [kept componentsJoinedByString:@"\n"];
+}
+
+static NSString *DDExtractCrashReportSummary(NSString *text) {
+    NSRange hdr = [text rangeOfString:@"---- Minecraft Crash Report ----" options:NSBackwardsSearch];
+    if (hdr.location == NSNotFound) return @"";
+    NSString *sub = [text substringFromIndex:hdr.location];
+    NSArray<NSString *> *lines = [sub componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    NSString *desc = nil;
+    NSString *exc = nil;
+    NSString *causedBy = nil;
+    for (NSUInteger i = 0; i < lines.count && i < 60; i++) {
+        NSString *trim = [lines[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!trim.length) continue;
+        if (!desc && [trim hasPrefix:@"Description:"]) {
+            desc = trim;
+            continue;
+        }
+        if (desc && !exc) {
+            if ([trim hasPrefix:@"-- "]) break;
+            if ([trim hasPrefix:@"at "]) continue;
+            exc = trim;
+            continue;
+        }
+        if (exc && !causedBy && [trim hasPrefix:@"Caused by:"]) {
+            causedBy = trim;
+            break;
+        }
+        if ([trim hasPrefix:@"-- System Details --"] || [trim hasPrefix:@"-- Head --"]) {
+            break;
+        }
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (desc.length) [parts addObject:desc];
+    if (exc.length) [parts addObject:exc];
+    if (causedBy.length) [parts addObject:causedBy];
+    NSString *joined = [parts componentsJoinedByString:@"\n"];
+    if (joined.length > 360) joined = [[joined substringToIndex:360] stringByAppendingString:@"..."];
+    return joined;
+}
+
 DDCrashAnalysis *_Nullable DDAnalyzeLogText(NSString *_Nullable logText) {
     if (!logText.length) return nil;
-    // Focus on the last 96 KB where failures occur.
-    NSString *tail = (logText.length > 98304) ? [logText substringFromIndex:logText.length - 98304] : logText;
+    // Focus on the last 96 KB where failures occur, and strip benign library directory dumps
+    // (e.g. "libspirv-cross.dylib: unknown type") so they never mask the real exception.
+    NSString *rawTail = (logText.length > 98304) ? [logText substringFromIndex:logText.length - 98304] : logText;
+    NSString *tail = DDStripBenignLogLines(rawTail);
+    NSString *crashSummary = DDExtractCrashReportSummary(tail);
+    NSString *searchTarget = crashSummary.length ? [crashSummary stringByAppendingFormat:@"\n%@", tail] : tail;
 
     struct {
         const char *needle;
@@ -317,12 +385,45 @@ DDCrashAnalysis *_Nullable DDAnalyzeLogText(NSString *_Nullable logText) {
         { "shaderc_compile_options_set_max_id_bound", "old_shaderc", "libshaderc.dylib quá cũ",
           "Minecraft 26.3 yêu cầu libshaderc v2026.4+. Hãy cài bản .tipa mới từ GitHub Actions 'Build iOS'.",
           NULL, NULL },
+        { "A required function is missing:", "missing_fn", "Thiếu hàm native trong thư viện (.dylib)",
+          "Một thư viện .dylib trong gói đang cũ hơn phiên bản LWJGL mà game yêu cầu. Hãy xem log chi tiết bên dưới.",
+          NULL, NULL },
+        { "Loading library OpenGL", "load_opengl", "Lỗi nạp OpenGL khi khởi động MC 26.3",
+          "MC 26.3 luôn nạp OpenGL lúc khởi động (kể cả khi chọn Vulkan). Hãy thử đổi sang OpenGL (MobileGlues) hoặc cài bản .tipa full mới nhất.",
+          "switch_opengl", "Chuyển sang OpenGL" },
+        { "Failed to locate library: OpenGL", "missing_opengl", "Không tìm thấy thư viện OpenGL",
+          "iOS không có OpenGL.framework hệ thống; cần libmobileglues.dylib và ANGLE trong Frameworks/. Hãy cập nhật bản .tipa mới nhất.",
+          "switch_opengl", "Chuyển sang OpenGL" },
+        { "Loading library vma", "load_vma", "Lỗi nạp thư viện VMA (LWJGL 3.4.3)",
+          "Kiểm tra liblwjgl_vma.dylib có khớp LWJGL 3.4.3 hay không (mở tab Log -> Test dylib).",
+          NULL, NULL },
+        { "Loading library spvc", "load_spvc", "Lỗi nạp SPIRV-Cross (libspirv-cross.dylib)",
+          "Kiểm tra libspirv-cross.dylib trong Frameworks/ (mở tab Log -> Test dylib).",
+          NULL, NULL },
+        { "Failed to locate library: libspirv-cross", "missing_spvc", "Thiếu libspirv-cross.dylib",
+          "Cần bản .tipa đầy đủ từ GitHub Actions 'Build iOS' (không dùng bản --ui-only).",
+          NULL, NULL },
+        { "Loading library shaderc", "load_shaderc", "Lỗi nạp Shaderc (libshaderc.dylib)",
+          "Kiểm tra libshaderc.dylib v2026.4 trong Frameworks/ (mở tab Log -> Test dylib).",
+          NULL, NULL },
+        { "Loading library SDL", "load_sdl", "Lỗi nạp SDL3 (libSDL3.dylib)",
+          "Kiểm tra libSDL3.dylib và lwjgl-sdl JAR trong thư mục libraries/.",
+          "reinstall_version", "Kiểm tra lại file game" },
+        { "Loading library freetype", "load_freetype", "Lỗi nạp FreeType (libfreetype.dylib)",
+          "Kiểm tra libfreetype.dylib trong Frameworks/ và xem chi tiết lỗi ở tab Log.",
+          NULL, NULL },
+        { "Loading library OpenAL", "load_openal", "Lỗi nạp OpenAL (libopenal.dylib)",
+          "Kiểm tra libopenal.dylib trong Frameworks/ (mở tab Log -> Test dylib).",
+          NULL, NULL },
+        { "Loading library STB", "load_stb", "Lỗi nạp STB (liblwjgl_stb.dylib)",
+          "Kiểm tra liblwjgl_stb.dylib (LWJGL 3.4.3) trong Frameworks/.",
+          NULL, NULL },
         { "OpenGL library already loaded", "gl_already_loaded", "Xung đột thư viện OpenGL giữa SDL3 & LWJGL",
-          "Chuyển tạm sang Vulkan/MoltenVK 1.4.2 hoặc mở lại app để SDL3 và LWJGL dùng chung libmobileglues.dylib.",
+          "Đóng hẳn app rồi mở lại để SDL3 và LWJGL dùng chung cùng một đường dẫn libmobileglues.dylib.",
           "switch_vulkan", "Đổi sang Vulkan" },
         { "BackendCreationException", "backend_fail", "Không khởi tạo được backend đồ họa",
           "Thử đổi giữa Vulkan (MoltenVK 1.4.2) và OpenGL (MobileGlues), hoặc xóa cache shader MobileGlues.",
-          "switch_vulkan", "Chuyển sang Vulkan" },
+          "switch_opengl", "Thử OpenGL (MobileGlues)" },
         { "No context is current", "gl_no_ctx", "Mất ngữ cảnh OpenGL (thường do mod shader khi chạy Vulkan)",
           "Mod Iris/Sodium yêu cầu OpenGL (MobileGlues). Hãy đổi backend sang OpenGL.",
           "switch_opengl", "Chuyển sang OpenGL" },
@@ -332,36 +433,45 @@ DDCrashAnalysis *_Nullable DDAnalyzeLogText(NSString *_Nullable logText) {
         { "VK_ERROR_", "vk_err", "Lỗi Vulkan / MoltenVK",
           "Thử tắt Fast Math MoltenVK, hoặc đổi sang OpenGL (MobileGlues) nếu shader gặp sự cố.",
           "switch_opengl", "Thử OpenGL (MobileGlues)" },
-        { "libspirv-cross", "missing_spvc", "Thiếu hoặc lỗi libspirv-cross.dylib",
-          "Cần bản .tipa đầy đủ từ GitHub Actions 'Build iOS' (không dùng bản --ui-only).",
-          NULL, NULL },
         { "UnsupportedClassVersionError", "java_ver", "Sai phiên bản Java",
           "Minecraft 26.3 yêu cầu OpenJDK 25. Kiểm tra lại java-runtime trong gói .app.",
+          NULL, NULL },
+        { "SecurityException", "sec_err", "Xung đột chữ ký JAR (SecurityException)",
+          "Kiểm tra xem có mod hoặc bản ghi đè lớp nằm trong package đã ký của Minecraft không.",
           NULL, NULL },
         { "NoClassDefFoundError", "missing_class", "Thiếu thư viện hoặc mod dependency",
           "Nếu mới cài mod Fabric, hãy cài thêm Fabric API hoặc bấm Kiểm tra/Tải lại phiên bản.",
           "reinstall_version", "Kiểm tra lại file game" },
         { "UnsatisfiedLinkError", "unsatisfied_link", "Không nạp được thư viện native (.dylib)",
-          "Chạy 'Test dylib' trong tab Log để biết chính xác file nào thiếu hoặc chưa khớp iOS 16.3.",
+          "Chạy 'Test dylib' trong tab Log hoặc xem log phiên trước để biết chính xác file/hàm nào lỗi.",
           NULL, NULL },
         { "A fatal error has been detected by the Java Runtime Environment", "hs_err", "JVM gặp lỗi nghiêm trọng (SIGSEGV/SIGBUS)",
           "Kiểm tra xem JIT đã bật chưa, tắt Fast Math / shader nặng, hoặc giảm RAM -Xmx.",
           "lower_ram", "Áp dụng cấu hình an toàn" },
         { "[FATAL NSException]", "nsexception", "Ứng dụng gặp ngoại lệ UIKit",
-          "Hãy chép log phiên trước để kiểm tra chi tiết stack trace.",
+          "Hãy mở log phiên trước để kiểm tra chi tiết stack trace.",
           NULL, NULL },
     };
 
     for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
         NSString *needle = @(rules[i].needle);
-        if ([tail rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        if ([searchTarget rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            NSString *excerpt = crashSummary.length ? crashSummary : DDExtractMatchingLine(tail, needle);
             return DDMakeCrash(@(rules[i].code),
                                @(rules[i].title),
                                @(rules[i].suggestion),
-                               DDExtractMatchingLine(tail, needle),
+                               excerpt,
                                rules[i].fixKey ? @(rules[i].fixKey) : nil,
                                rules[i].fixLabel ? @(rules[i].fixLabel) : nil);
         }
+    }
+
+    if (crashSummary.length > 0) {
+        return DDMakeCrash(@"mc_crash",
+                           @"Minecraft gặp lỗi khi chạy",
+                           @"Bấm 'Xem log' để đọc đầy đủ crash report phiên trước.",
+                           crashSummary,
+                           NULL, NULL);
     }
 
     // Detect silent iOS Jetsam termination: JVM launched, never exited cleanly.

@@ -3,8 +3,8 @@
   "app": {
     "name": "DroidDirect",
     "bundle_id": "vn.starling.droiddirect03",
-    "version": "2.0.0",
-    "build": "200",
+    "version": "2.0.1",
+    "build": "201",
     "min_ios": "16.0",
     "default_mc_version": "26.3"
   },

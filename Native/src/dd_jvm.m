@@ -551,19 +551,22 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     }
 
     BOOL useOpenGL = [backend isEqualToString:@"opengl"];
+    BOOL hasMobileGlues = DDHasMobileGluesSupport();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *mgPath = [fw stringByAppendingPathComponent:@"libmobileglues.dylib"];
-    if (useOpenGL && !DDHasMobileGluesSupport()) {
+    if (useOpenGL && !hasMobileGlues) {
         if (outError) *outError = DDJVMError(8, @"Đã chọn OpenGL nhưng thiếu libmobileglues.dylib hoặc ANGLE (libEGL/libGLESv2) trong Frameworks/.");
         return NO;
     }
 
-    // Set GL library env vars BEFORE SDL3 video init so SDL3 and LWJGL 3.4.3
-    // resolve the exact same absolute path (avoids "OpenGL library already loaded").
+    // Minecraft 26.3's NativeLibrariesBootstrap unconditionally probes OpenGL at startup
+    // (even when preferredGraphicsBackend is vulkan). iOS has no system OpenGL.framework,
+    // so whenever MobileGlues + ANGLE are bundled we ALWAYS export MG_DIR_PATH and point
+    // SDL3 & LWJGL at the exact same absolute libmobileglues.dylib path.
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     BOOL verboseVk = [ud boolForKey:DDPrefVerboseVulkan];
     BOOL fastMath = [ud boolForKey:DDPrefMvkFastMath];
-    if (useOpenGL) {
+    if (hasMobileGlues) {
         DDWriteMobileGluesConfig(NO);
         setenv("MG_DIR_PATH", DDMobileGluesDir().UTF8String, 1);
         setenv("SDL_OPENGL_LIBRARY", mgPath.UTF8String, 1);
@@ -673,8 +676,11 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     [args addObject:@"-Djava.prefs.PreferencesFactory=java.util.prefs.FileSystemPreferencesFactory"];
     [args addObject:@"-Djava.awt.headless=true"];
     [args addObject:@"-Djava.net.preferIPv4Stack=true"];
+    [args addObject:@"-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=true"];
+    // Keep LWJGL bootstrap diagnostics active (~25 startup lines, zero per-frame overhead).
+    [args addObject:@"-Dorg.lwjgl.util.Debug=true"];
     if (verboseVk) {
-        [args addObject:@"-Dorg.lwjgl.util.Debug=true"];
+        [args addObject:@"-Dorg.lwjgl.util.DebugLoader=true"];
     }
     [args addObject:[NSString stringWithFormat:@"-DUIScreen.maximumFramesPerSecond=%ld", (long)maxFps]];
 
@@ -691,7 +697,7 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.vulkan.libname=%@/libMoltenVK.dylib", fw]];
     [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.openal.libname=%@/libopenal.dylib", fw]];
     [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.freetype.libname=%@/libfreetype.dylib", fw]];
-    if (useOpenGL) {
+    if (hasMobileGlues) {
         [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%@", mgPath]];
         [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengles.libname=%@", mgPath]];
     }
@@ -824,7 +830,7 @@ void DDRunJavaVersionProbe(void (^completion)(BOOL ok, NSString *summary)) {
             @[ @"liblwjgl.dylib", @"JNI_OnLoad" ],
             @[ @"liblwjgl_stb.dylib", @"" ],
             @[ @"liblwjgl_opengl.dylib", @"" ],
-            @[ @"liblwjgl_vma.dylib", @"" ],
+            @[ @"liblwjgl_vma.dylib", @"Java_org_lwjgl_util_vma_Vma_nvmaCreateAllocator" ],
             @[ @"libMoltenVK.dylib", @"vkCreateInstance" ],
             @[ @"libshaderc.dylib", @"shaderc_compile_options_set_max_id_bound" ],
             @[ @"libspirv-cross.dylib", @"spvc_context_create" ],
@@ -834,6 +840,10 @@ void DDRunJavaVersionProbe(void (^completion)(BOOL ok, NSString *summary)) {
         for (NSArray<NSString *> *t in targets) {
             NSString *p = fw ? [fw stringByAppendingPathComponent:t[0]] : nil;
             allOk &= probeLib(t[0], p, t[1].length ? t[1] : nil);
+        }
+        if (DDHasMobileGluesSupport()) {
+            DDWriteMobileGluesConfig(NO);
+            setenv("MG_DIR_PATH", DDMobileGluesDir().UTF8String, 1);
         }
         NSArray<NSArray<NSString *> *> *optTargets = @[
             @[ @"libEGL.framework/libEGL", @"eglGetDisplay" ],

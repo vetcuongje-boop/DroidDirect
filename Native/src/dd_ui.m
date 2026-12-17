@@ -525,10 +525,13 @@ static UIImage *_Nullable DDLoadAppIconImage(void) {
     self.crashBodyLabel = DDMakeLabel(@"", 11.5, UIFontWeightRegular, DDTextPrimary());
     UIStackView *cBtns = [[UIStackView alloc] init];
     cBtns.axis = UILayoutConstraintAxisHorizontal;
+    cBtns.distribution = UIStackViewDistributionFillEqually;
     cBtns.spacing = 8;
     self.crashFixBtn = DDMakePillButton(@"Sửa nhanh", DDErrorColor(), DDColorHex(0x2B0907, 1.0), self, @selector(applyCrashFixTapped));
+    UIButton *cLog = DDMakePillButton(@"Xem log", DDSurfaceHigh(), DDTextPrimary(), self, @selector(viewPrevLogTapped));
     UIButton *cDismiss = DDMakePillButton(@"Ẩn", DDSurfaceHigh(), DDTextSecondary(), self, @selector(dismissCrashTapped));
     [cBtns addArrangedSubview:self.crashFixBtn];
+    [cBtns addArrangedSubview:cLog];
     [cBtns addArrangedSubview:cDismiss];
     [cs addArrangedSubview:self.crashTitleLabel];
     [cs addArrangedSubview:self.crashBodyLabel];
@@ -1147,7 +1150,7 @@ static UIImage *_Nullable DDLoadAppIconImage(void) {
         self.crashCard.hidden = NO;
         self.crashTitleLabel.text = [NSString stringWithFormat:@"⚠ %@", self.latestCrash.title];
         self.crashBodyLabel.text = self.latestCrash.excerpt.length
-            ? [NSString stringWithFormat:@"%@\n(%@)", self.latestCrash.suggestion, self.latestCrash.excerpt]
+            ? [NSString stringWithFormat:@"%@\n\n%@", self.latestCrash.suggestion, self.latestCrash.excerpt]
             : self.latestCrash.suggestion;
         self.crashFixBtn.hidden = (self.latestCrash.fixActionKey == nil);
         if (self.latestCrash.fixActionLabel) {
@@ -1258,8 +1261,17 @@ static UIImage *_Nullable DDLoadAppIconImage(void) {
         self.logCrashHint.hidden = YES;
     }
     self.logTextView.text = text;
-    if (text.length > 0 && self.logSourceSeg.selectedSegmentIndex == 0) {
-        [self.logTextView scrollRangeToVisible:NSMakeRange(text.length - 1, 1)];
+    if (text.length > 0) {
+        if (self.logSourceSeg.selectedSegmentIndex == 0) {
+            [self.logTextView scrollRangeToVisible:NSMakeRange(text.length - 1, 1)];
+        } else {
+            NSRange crashR = [text rangeOfString:@"---- Minecraft Crash Report ----" options:NSBackwardsSearch];
+            if (crashR.location != NSNotFound) {
+                [self.logTextView scrollRangeToVisible:crashR];
+            } else {
+                [self.logTextView scrollRangeToVisible:NSMakeRange(text.length - 1, 1)];
+            }
+        }
     }
 }
 
@@ -1385,6 +1397,13 @@ static UIImage *_Nullable DDLoadAppIconImage(void) {
     }
     self.crashDismissed = YES;
     [self refreshHome];
+}
+
+- (void)viewPrevLogTapped {
+    if (self.logSourceSeg) {
+        self.logSourceSeg.selectedSegmentIndex = 1;
+    }
+    [self selectTab:3];
 }
 
 - (void)dismissCrashTapped {

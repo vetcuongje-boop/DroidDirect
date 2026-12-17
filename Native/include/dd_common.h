@@ -6,11 +6,11 @@
 #include <stdint.h>
 
 #ifndef DD_APP_VERSION
-#define DD_APP_VERSION "2.0.0"
+#define DD_APP_VERSION "2.0.1"
 #endif
 
 #ifndef DD_APP_BUILD
-#define DD_APP_BUILD "200"
+#define DD_APP_BUILD "201"
 #endif
 
 #ifndef DD_DEFAULT_MC

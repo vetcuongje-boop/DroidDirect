@@ -351,6 +351,11 @@ class TestObjCSourceHygiene(unittest.TestCase):
         self.assertIn("openURL:(NSURL *)url options:", ui_src, "DDAppDelegate must implement application:openURL:options:")
         main_src = (NATIVE_DIR / "src" / "main.m").read_text(encoding="utf-8")
         self.assertIn('visibility("default")', main_src, "main() must remain exported for JLI dlsym re-entry")
+        hooks_src = (NATIVE_DIR / "src" / "dd_hooks.m").read_text(encoding="utf-8")
+        self.assertIn("DDStripBenignLogLines", hooks_src)
+        self.assertNotIn('{ "libspirv-cross",', hooks_src, "Bare libspirv-cross rule falsely matches MC 26.3 directory dump")
+        jvm_src = (NATIVE_DIR / "src" / "dd_jvm.m").read_text(encoding="utf-8")
+        self.assertIn("if (hasMobileGlues)", jvm_src)
 
 
 if __name__ == "__main__":
