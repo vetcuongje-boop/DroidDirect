@@ -35,10 +35,17 @@ upstream runtime binaries, each retaining its own license:
    - FreeType: FreeType License (FTL) / GPL-2.0-or-later
    - LWJGL VMA: BSD-3-Clause / VulkanMemoryAllocator (MIT)
 
-6. Optional MobileGlues (OpenGL fallback backend)
-   - Source: https://github.com/MobileGL-Dev/MobileGlues
-   - License: LGPL-2.1-only
+6. MobileGlues & ANGLE Metal (OpenGL backend for Sodium / Iris Shaders)
+   - MobileGlues source: https://github.com/MobileGL-Dev/MobileGlues (LGPL-2.1-only)
+   - Minimal iOS ANGLE Metal ES 3.0 adjustments applied in Scripts/build_missing_natives.sh are licensed under LGPL-2.1-only alongside MobileGlues.
+   - ANGLE (libEGL.framework / libGLESv2.framework): BSD-3-Clause (via Amethyst-iOS f98c4133)
 
-7. Design & compatibility references (no code copied)
+7. External metadata/content APIs (queried at runtime by user action)
+   - Mojang piston-meta / resources.download.minecraft.net
+   - Fabric Meta & Maven (meta.fabricmc.net, maven.fabricmc.net)
+   - Modrinth API v2 & CDN (api.modrinth.com, cdn.modrinth.com)
+
+8. Design & compatibility references (no code copied)
    - Amethyst-iOS / PojavLauncher_iOS (GPL-3.0) — iOS TrollStore JIT & JLI patterns
-   - ZalithLauncher 2 — Material 3 dark surface color palette inspiration
+   - ZalithLauncher 2 — Material 3 dark surface color palette inspiration (7 themes)
+   - Luros (1103945342/Luros, MIT) — on-device iOS build toolchain conventions

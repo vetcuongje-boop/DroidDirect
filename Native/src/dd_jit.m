@@ -190,18 +190,28 @@ NSInteger DDMemoryFootprintMB(void) {
     return -1;
 }
 
-NSInteger DDRecommendedMaxHeapMB(void) {
+NSInteger DDRecommendedMaxHeapMBForBackend(NSString *_Nullable backend) {
     NSInteger avail = DDAvailableMemoryMB();
     NSInteger phys = DDPhysicalMemoryMB();
+    BOOL useOpenGL = [backend isEqualToString:@"opengl"];
+    // OpenGL via MobileGlues + ANGLE Metal retains textures inside the app's
+    // off-heap footprint (~1.3-1.4 GB), so reserve extra headroom over Vulkan.
+    NSInteger reserve = useOpenGL ? 1250 : 850;
+    NSInteger cap4GB = useOpenGL ? 1152 : 1536;
     if (avail > 0) {
-        // Leave headroom for MoltenVK/Metal, shaderc, metaspace, code cache, and iOS Jetsam.
-        NSInteger target = avail - 850;
-        if (target < 768) target = 768;
-        if (target > 1536 && phys <= 4608) target = 1536;
+        NSInteger target = avail - reserve;
+        if (target < 640) target = 640;
+        if (target > cap4GB && phys <= 4608) target = cap4GB;
         if (target > 3072) target = 3072;
         return (target / 64) * 64;
     }
-    return (phys <= 4608) ? 1280 : 1792;
+    if (phys <= 4608) return useOpenGL ? 1024 : 1280;
+    return useOpenGL ? 1536 : 1792;
+}
+
+NSInteger DDRecommendedMaxHeapMB(void) {
+    NSString *bk = [NSUserDefaults.standardUserDefaults stringForKey:DDPrefBackend] ?: @"vulkan";
+    return DDRecommendedMaxHeapMBForBackend(bk);
 }
 
 NSString *DDDeviceModelIdentifier(void) {

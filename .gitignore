@@ -12,7 +12,9 @@ Native/build/
 Native/dist/
 Native/.cache/
 Native/natives/
+Native/natives-*/
 Native/DroidDirectShims.jar
+luros-project.json
 
 # Runtime / downloaded caches
 .cache/

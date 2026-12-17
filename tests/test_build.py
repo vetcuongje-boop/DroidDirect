@@ -129,9 +129,15 @@ class TestManifestAndEntitlements(unittest.TestCase):
             self.assertRegex(fw["sha256"], hex64)
             self.assertNotIn(fw["id"], ids)
             ids.add(fw["id"])
-        self.assertTrue({"sdl3", "lwjgl343", "moltenvk", "openal", "freetype", "lwjgl_vma"}.issubset(ids))
+        self.assertTrue({
+            "sdl3", "lwjgl343", "moltenvk", "openal", "freetype", "lwjgl_vma",
+            "angle_egl", "angle_egl_plist", "angle_glesv2", "angle_glesv2_plist",
+        }.issubset(ids))
         req_built = {x["file"] for x in m["built_natives"]["required_vulkan"]}
         self.assertEqual(req_built, {"libshaderc.dylib", "libspirv-cross.dylib"})
+        opt_built = {x["file"] for x in m["built_natives"]["optional"]}
+        self.assertIn("libmobileglues.dylib", opt_built)
+        self.assertIn("GameController", dd_build.FRAMEWORKS)
 
     def test_entitlements_ppl_safe(self):
         for fname, expect_nosandbox in [
@@ -270,6 +276,31 @@ class TestMachOAndPackaging(unittest.TestCase):
                 pl = plistlib.loads(zf.read("Payload/DroidDirect.app/Info.plist"))
                 self.assertEqual(pl["MinimumOSVersion"], "16.0")
                 self.assertIn("apple-magnifier", pl["LSApplicationQueriesSchemes"])
+                self.assertEqual(pl["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["droiddirect"])
+                self.assertIn("CFBundleIcons", pl)
+                self.assertEqual(len(pl["CFBundleDocumentTypes"]), 2)
+
+    def test_app_icon_and_luros_generator(self):
+        icon = NATIVE_DIR / "resources" / "AppIcon.png"
+        self.assertTrue(icon.is_file())
+        hdr = icon.read_bytes()[:24]
+        self.assertEqual(hdr[:8], b"\x89PNG\r\n\x1a\n")
+        w, h = struct.unpack(">II", hdr[16:24])
+        self.assertGreaterEqual(w, 1024)
+        self.assertEqual(w, h)
+
+        sys.path.insert(0, str(REPO_ROOT / "Scripts"))
+        import setup_luros  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "luros-project.json"
+            setup_luros.main(["--luros-root", td, "-o", str(out)])
+            proj = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(proj["schemaVersion"], 1)
+            self.assertEqual(proj["language"], "objc")
+            self.assertEqual(proj["kind"], "app")
+            self.assertEqual(proj["package"]["id"], "vn.starling.droiddirect03")
+            self.assertEqual(proj["deploymentTarget"], "16.0")
+            self.assertTrue(any(s.get("style") == "non-global" for s in proj["build"]["steps"]))
 
 
 class TestObjCSourceHygiene(unittest.TestCase):
@@ -293,6 +324,14 @@ class TestObjCSourceHygiene(unittest.TestCase):
             self.assertEqual(code.count("{"), code.count("}"), f"{f.name} has unbalanced curly braces")
             self.assertEqual(code.count("("), code.count(")"), f"{f.name} has unbalanced parentheses")
             self.assertEqual(code.count("["), code.count("]"), f"{f.name} has unbalanced square brackets")
+            # Ensure ARC-forbidden `NSString *` is not placed inside C structs.
+            for m in re.finditer(r"\bstruct\b[^{;]*\{([^{}]*)\}", code):
+                self.assertNotIn("NSString *", m.group(1), f"{f.name} puts NSString * inside a C struct (forbidden under ARC)")
+
+        ui_src = (NATIVE_DIR / "src" / "dd_ui.m").read_text(encoding="utf-8")
+        self.assertIn("openURL:(NSURL *)url options:", ui_src, "DDAppDelegate must implement application:openURL:options:")
+        main_src = (NATIVE_DIR / "src" / "main.m").read_text(encoding="utf-8")
+        self.assertIn('visibility("default")', main_src, "main() must remain exported for JLI dlsym re-entry")
 
 
 if __name__ == "__main__":

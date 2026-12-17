@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Keep `_main` explicitly exported so Darwin OpenJDK JLI's `dlsym(RTLD_DEFAULT, "main")`
+// succeeds even when release binaries are stripped with `strip -x` / non-global.
+__attribute__((visibility("default")))
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         // 1. Darwin OpenJDK JLI spawns `apple_main` and re-invokes `main` via

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Build mode (full builds shaderc/spirv-cross + .tipa; fast builds UI/JRE-only .tipa)"
+        description: "Build mode (full builds shaderc/spirv-cross/mobileglues + .tipa; ui-only builds shell + shims only)"
         type: choice
         default: full
         options:
@@ -33,24 +33,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-ios:
+  verify-and-compile:
+    name: Verify tests, shims & Obj-C compile
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools
-        run: |
-          brew install cmake ninja ldid
+      - name: Install ldid
+        run: brew install ldid
 
-      - name: Set up JDK 25 (for compiling & verifying shims)
+      - name: Set up JDK 25 (verify both shim emitters)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "25"
 
-      - name: Run Python build tests & verify both shim emitters on JDK 25
+      - name: Run Python unit tests & JDK 25 -Xverify:all shim checks
         run: |
           python3 -m unittest discover -s tests -v
           python3 Native/make_shims.py -o /tmp/shims-javac.jar
@@ -83,63 +83,121 @@ jobs:
           java -Xverify:all -cp /tmp:/tmp/shims-javac.jar VerifyShims
           java -Xverify:all -cp /tmp:/tmp/shims-py.jar VerifyShims
 
-      - name: Cache built iOS shader natives
-        if: ${{ inputs.mode != 'ui-only' }}
-        id: natives-cache
+      - name: Compile UI-only .tipa (TrollStore & Sandboxed)
+        run: |
+          mkdir -p dist
+          python3 Native/build.py --trollstore --ui-only --format tipa -o dist/DroidDirect-Native-trollstore-uionly.tipa
+          python3 Native/build.py --sandboxed --ui-only --format tipa -o dist/DroidDirect-Native-sandboxed-uionly.tipa
+          lipo -info Native/build/DroidDirect.app/DroidDirect
+          otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
+          nm -gU Native/build/DroidDirect.app/DroidDirect > /tmp/dd-syms.txt
+          grep -qE " _main$" /tmp/dd-syms.txt
+          ldid -e Native/build/DroidDirect.app/DroidDirect
+
+      - name: Upload UI-only artifacts (when mode == ui-only)
+        if: ${{ inputs.mode == 'ui-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: droiddirect-native-ios-ui-only
+          path: dist/*
+          if-no-files-found: error
+
+  build-natives:
+    name: Build native (${{ matrix.target }})
+    if: ${{ inputs.mode != 'ui-only' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [shaderc, spirv-cross, mobileglues]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ${{ matrix.target }}
+        id: nat-cache
         uses: actions/cache@v4
         with:
-          path: Native/natives
-          key: ios-arm64-natives-v1-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
+          path: Native/natives-${{ matrix.target }}
+          key: ios-arm64-v2-${{ matrix.target }}-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
 
-      - name: Build libshaderc.dylib & libspirv-cross.dylib (iOS arm64)
-        if: ${{ inputs.mode != 'ui-only' && steps.natives-cache.outputs.cache-hit != 'true' }}
+      - name: Install cmake & ninja
+        if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
+        run: brew install cmake ninja
+
+      - name: Build ${{ matrix.target }} (iOS arm64)
+        if: ${{ steps.nat-cache.outputs.cache-hit != 'true' }}
         env:
           SHADERC_REF: ${{ inputs.shaderc_ref || 'v2026.4' }}
         run: |
           chmod +x Scripts/build_missing_natives.sh
-          Scripts/build_missing_natives.sh Native/natives
+          Scripts/build_missing_natives.sh "Native/natives-${{ matrix.target }}" --only "${{ matrix.target }}"
+
+      - name: Upload ${{ matrix.target }} dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: Native/natives-${{ matrix.target }}/*.dylib
+          retention-days: 1
+          if-no-files-found: error
+
+  package-tipa:
+    name: Package full .tipa (Vulkan + MobileGlues)
+    if: ${{ inputs.mode != 'ui-only' }}
+    needs: [verify-and-compile, build-natives]
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Download built iOS arm64 natives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: Native/natives
+          merge-multiple: true
 
       - name: Package Luros natives archive
-        if: ${{ inputs.mode != 'ui-only' }}
         run: |
+          ls -lh Native/natives
           mkdir -p dist
           (cd Native/natives && zip -qry "$GITHUB_WORKSPACE/dist/droiddirect-natives-ios-arm64.zip" *.dylib)
-          ls -lh dist/
 
       - name: Cache upstream pinned runtimes
-        if: ${{ inputs.mode != 'ui-only' }}
         uses: actions/cache@v4
         with:
           path: Native/.cache
-          key: ios-arm64-runtime-cache-${{ hashFiles('Native/runtime_manifest.json') }}
+          key: ios-arm64-runtime-cache-v2-${{ hashFiles('Native/runtime_manifest.json') }}
 
       - name: Build DroidDirect Native (.tipa — TrollStore unsandboxed)
         run: |
-          mkdir -p dist
-          FLAGS="--trollstore --format tipa"
-          if [ "${{ inputs.mode }}" = "ui-only" ]; then
-            FLAGS="$FLAGS --ui-only"
-          fi
-          python3 Native/build.py $FLAGS -o dist/DroidDirect-Native-trollstore.tipa
+          python3 Native/build.py --trollstore --format tipa -o dist/DroidDirect-Native-trollstore.tipa
 
       - name: Build DroidDirect Native (.tipa — Sandboxed TrollStore)
         run: |
-          FLAGS="--sandboxed --format tipa"
-          if [ "${{ inputs.mode }}" = "ui-only" ]; then
-            FLAGS="$FLAGS --ui-only"
-          fi
-          python3 Native/build.py $FLAGS -o dist/DroidDirect-Native-sandboxed.tipa
+          python3 Native/build.py --sandboxed --format tipa -o dist/DroidDirect-Native-sandboxed.tipa
 
-      - name: Inspect built binary with lipo & otool
+      - name: Inspect final bundle & Frameworks
         run: |
           lipo -info Native/build/DroidDirect.app/DroidDirect
           otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
-          ldid -e Native/build/DroidDirect.app/DroidDirect
+          ls -lh Native/build/DroidDirect.app/Frameworks/
           ls -lh dist/
 
-      - name: Upload artifacts
+      - name: Upload full artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: droiddirect-native-ios-${{ inputs.mode || 'full' }}
+          name: droiddirect-native-ios-full
           path: dist/*
           if-no-files-found: error

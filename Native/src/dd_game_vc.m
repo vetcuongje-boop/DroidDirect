@@ -1,9 +1,9 @@
 #import "dd_common.h"
 
+#import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 
-// Hidden text field forwarding software keyboard input to SDL3 without leaving the game.
 @interface DDPassthroughView : UIView
 @end
 @implementation DDPassthroughView
@@ -16,7 +16,6 @@
 @interface DDKeyInputField : UITextField
 @property (nonatomic, copy) void (^onBackspace)(void);
 @end
-
 @implementation DDKeyInputField
 - (void)deleteBackward {
     [super deleteBackward];
@@ -24,15 +23,17 @@
 }
 @end
 
-// Translucent touch pad button supporting press/release and optional toggle mode.
+// Translucent touch pad button supporting press/release, toggle mode, haptics, and edit mode.
 @interface DDVirtualButton : UIControl
 @property (nonatomic, copy) NSString *labelText;
 @property (nonatomic, assign) int scancode;     // >0 for keyboard HID scancode
 @property (nonatomic, assign) int mouseButton;  // 1=left, 2=middle, 3=right
 @property (nonatomic, assign) BOOL toggleMode;
 @property (nonatomic, assign) BOOL toggledOn;
+@property (nonatomic, assign) BOOL isSecondary;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, copy, nullable) void (^onTap)(void);
+@property (nonatomic, copy, nullable) void (^onHaptic)(void);
 @end
 
 @implementation DDVirtualButton
@@ -43,15 +44,15 @@
         _labelText = [title copy];
         _scancode = scancode;
         _mouseButton = mouseButton;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.48];
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.52];
         self.layer.cornerRadius = 12;
         self.layer.borderWidth = 1.0;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
         self.clipsToBounds = YES;
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.text = title;
-        _titleLabel.textColor = [UIColor colorWithWhite:0.96 alpha:0.92];
+        _titleLabel.textColor = [UIColor colorWithWhite:0.96 alpha:0.94];
         _titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
         _titleLabel.textAlignment = NSTextAlignmentCenter;
         _titleLabel.adjustsFontSizeToFitWidth = YES;
@@ -71,11 +72,11 @@
 
 - (void)refreshVisual:(BOOL)active {
     if (active) {
-        self.backgroundColor = [DDAccentColor() colorWithAlphaComponent:0.55];
+        self.backgroundColor = [DDAccentColor() colorWithAlphaComponent:0.58];
         self.layer.borderColor = DDAccentColor().CGColor;
     } else {
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.48];
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.52];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
     }
 }
 
@@ -88,6 +89,7 @@
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.onHaptic) self.onHaptic();
     if (self.onTap) {
         [self refreshVisual:YES];
         return;
@@ -128,6 +130,7 @@
 // Full-screen touch surface forwarding drags/taps beneath the virtual control buttons.
 @interface DDTouchSurfaceView : UIView
 @property (nonatomic, assign) CGFloat sensitivity;
+@property (nonatomic, copy, nullable) void (^onLongPressStart)(void);
 @end
 
 @implementation DDTouchSurfaceView {
@@ -176,11 +179,12 @@
         DDSDLSendMouseButton(1, YES);
     } else {
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(420 * NSEC_PER_MSEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) s = weakSelf;
             if (!s || s->_touchToken != token || !s->_activeTouch || s->_movedFar || !s->_startedGrabbed) return;
             s->_holdingMine = YES;
+            if (s.onLongPressStart) s.onLongPressStart();
             DDSDLSendMouseButton(1, YES);
         });
     }
@@ -241,11 +245,21 @@
 
 @interface DDGameViewController () <UITextFieldDelegate>
 @property (nonatomic, copy) NSString *versionId;
+@property (nonatomic, copy) NSString *gameDir;
+@property (nonatomic, assign) NSInteger overrideRamMB;
 @property (nonatomic, copy) NSString *backend;
 @property (nonatomic, strong) DDAccount *account;
 @property (nonatomic, strong) UIView *surfaceHost;
 @property (nonatomic, strong) DDTouchSurfaceView *touchSurface;
 @property (nonatomic, strong) UIView *controlsContainer;
+@property (nonatomic, strong) UIView *dpadGroup;
+@property (nonatomic, strong) UIView *rpadGroup;
+@property (nonatomic, strong) UIView *hotbarGroup;
+@property (nonatomic, strong) NSMutableArray<DDVirtualButton *> *allPadButtons;
+@property (nonatomic, strong) NSMutableArray<UIPanGestureRecognizer *> *editPanGestures;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *hudOffsets;
+@property (nonatomic, strong) UIView *editBanner;
+@property (nonatomic, strong) UIView *pauseMenu;
 @property (nonatomic, strong) UIView *bootOverlay;
 @property (nonatomic, strong) UILabel *bootTitle;
 @property (nonatomic, strong) UILabel *bootStatus;
@@ -255,23 +269,49 @@
 @property (nonatomic, strong) UITextView *logDrawerText;
 @property (nonatomic, strong) UILabel *ramPill;
 @property (nonatomic, strong) DDKeyInputField *kbField;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *hapticGen;
 @property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, strong) CADisplayLink *gamepadLink;
 @property (nonatomic, weak) UIView *adoptedSDLView;
+@property (nonatomic, weak) GCController *activeGamepad;
 @property (nonatomic, assign) BOOL launchStarted;
 @property (nonatomic, assign) BOOL controlsVisible;
+@property (nonatomic, assign) BOOL editingHUD;
+@property (nonatomic, assign) BOOL hapticsEnabled;
+@property (nonatomic, assign) CGFloat controlOpacity;
+@property (nonatomic, assign) CGFloat controlScale;
+@property (nonatomic, copy) NSString *controlPreset;
 @property (nonatomic, assign) NSInteger pollTicks;
+@property (nonatomic, assign) BOOL gpW, gpA, gpS, gpD, gpSneak;
+@property (nonatomic, assign) BOOL gpAtk, gpUse;
 @end
 
 @implementation DDGameViewController
 
-- (instancetype)initWithVersion:(NSString *)versionId backend:(NSString *)backend account:(DDAccount *)account {
+- (instancetype)initWithVersion:(NSString *)versionId
+                        gameDir:(NSString *)gameDir
+                  overrideRamMB:(NSInteger)overrideRamMB
+                        backend:(NSString *)backend
+                        account:(DDAccount *)account {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _versionId = [versionId copy];
+        _gameDir = [gameDir.length ? gameDir : DDActiveGameDir() copy];
+        _overrideRamMB = overrideRamMB;
         _backend = [backend copy];
         _account = account ?: [DDAccount demoAccount];
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
         _controlsVisible = ([ud objectForKey:DDPrefShowControls] == nil) ? YES : [ud boolForKey:DDPrefShowControls];
+        _hapticsEnabled = ([ud objectForKey:DDPrefHapticsEnabled] == nil) ? YES : [ud boolForKey:DDPrefHapticsEnabled];
+        double op = [ud doubleForKey:DDPrefControlOpacity];
+        _controlOpacity = (op >= 0.2 && op <= 1.0) ? op : 0.85;
+        double sc = [ud doubleForKey:DDPrefControlScale];
+        _controlScale = (sc >= 0.7 && sc <= 1.4) ? sc : 1.0;
+        _controlPreset = [ud stringForKey:DDPrefControlPreset] ?: @"standard";
+        NSDictionary *saved = [ud dictionaryForKey:DDPrefHudLayoutOffsets];
+        _hudOffsets = saved ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+        _allPadButtons = [NSMutableArray array];
+        _editPanGestures = [NSMutableArray array];
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
@@ -279,6 +319,7 @@
 
 - (void)dealloc {
     [_pollTimer invalidate];
+    [_gamepadLink invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
@@ -298,6 +339,14 @@
     return UIRectEdgeAll;
 }
 
+- (void)triggerHaptic {
+    if (!self.hapticsEnabled) return;
+    if (!self.hapticGen) {
+        self.hapticGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    }
+    [self.hapticGen impactOccurredWithIntensity:0.55];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
@@ -313,6 +362,8 @@
     self.touchSurface.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     double sens = [NSUserDefaults.standardUserDefaults doubleForKey:DDPrefTouchSensitivity];
     self.touchSurface.sensitivity = (sens > 0.1) ? sens : 1.0;
+    __weak typeof(self) weakSelf = self;
+    self.touchSurface.onLongPressStart = ^{ [weakSelf triggerHaptic]; };
     [self.view addSubview:self.touchSurface];
 
     // 3. Hidden keyboard field.
@@ -327,11 +378,15 @@
     };
     [self.view addSubview:self.kbField];
 
-    // 4. Virtual controls + top bar.
+    // 4. Virtual controls + top bar + overlays.
     [self buildControls];
     [self buildTopBar];
+    [self buildEditBanner];
+    [self buildPauseMenu];
     [self buildLogDrawer];
     [self buildBootOverlay];
+    [self applyControlAppearance];
+    [self setupGameControllers];
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onLogUpdated)
                                                name:DDLogUpdatedNotification object:nil];
@@ -340,29 +395,36 @@
     [self onLogUpdated];
 }
 
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
+- (void)requestLandscapeIfNeeded {
     if (@available(iOS 16.0, *)) {
         UIWindowScene *scene = self.view.window.windowScene;
-        if (scene) {
+        if (!scene) return;
+        CGSize sz = self.view.window.bounds.size;
+        if (sz.width < sz.height) {
             UIWindowSceneGeometryPreferencesIOS *prefs =
                 [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
             [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) {
                 DDLogf(@"[UI] Landscape orientation request note: %@", err.localizedDescription);
             }];
+            [self setNeedsUpdateOfSupportedInterfaceOrientations];
         }
-        [self setNeedsUpdateOfSupportedInterfaceOrientations];
     }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self requestLandscapeIfNeeded];
     if (!self.launchStarted) {
         self.launchStarted = YES;
         [self startPollTimer];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             NSError *err = nil;
-            if (!DDLaunchMinecraft(self.versionId, self.account, self.backend, &err)) {
+            if (!DDLaunchMinecraft(self.versionId, self.gameDir, self.overrideRamMB, self.account, self.backend, &err)) {
                 [self showFailure:err.localizedDescription ?: @"Không thể khởi chạy Minecraft."];
             } else {
-                self.bootStatus.text = @"JVM 25 đang khởi động · Đang chờ cửa sổ SDL3 / MoltenVK...";
+                NSString *ren = [self.backend isEqualToString:@"opengl"] ? @"MobileGlues / ANGLE" : @"MoltenVK 1.4.2";
+                self.bootStatus.text = [NSString stringWithFormat:@"JVM 25 đang khởi động · Đang chờ cửa sổ SDL3 / %@...", ren];
             }
         });
     }
@@ -371,8 +433,104 @@
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.adoptedSDLView && self.adoptedSDLView.superview == self.surfaceHost) {
-        self.adoptedSDLView.frame = self.surfaceHost.bounds;
+        // Guard against SDL separate-window collapsing to portrait bounds on iOS 16+.
+        CGRect target = self.surfaceHost.bounds;
+        if (!CGRectEqualToRect(self.adoptedSDLView.frame, target)) {
+            self.adoptedSDLView.frame = target;
+        }
+        if (target.size.width < target.size.height) {
+            [self requestLandscapeIfNeeded];
+        }
     }
+    [self applySavedGroupTransforms];
+}
+
+// MARK: - Controls & Editable HUD
+
+- (void)attachDragHandle:(UIView *)group key:(NSString *)key {
+    group.accessibilityIdentifier = key;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleGroupPan:)];
+    pan.enabled = NO;
+    [group addGestureRecognizer:pan];
+    [self.editPanGestures addObject:pan];
+}
+
+- (void)handleGroupPan:(UIPanGestureRecognizer *)gr {
+    UIView *v = gr.view;
+    NSString *key = v.accessibilityIdentifier;
+    if (!v || !key.length) return;
+    CGPoint delta = [gr translationInView:self.controlsContainer];
+    [gr setTranslation:CGPointZero inView:self.controlsContainer];
+    NSArray<NSNumber *> *cur = self.hudOffsets[key] ?: @[ @0, @0 ];
+    CGFloat nx = MAX(-240.0, MIN(240.0, cur[0].doubleValue + delta.x));
+    CGFloat ny = MAX(-200.0, MIN(120.0, cur[1].doubleValue + delta.y));
+    self.hudOffsets[key] = @[ @(nx), @(ny) ];
+    [self applySavedGroupTransforms];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed) {
+        [self.pollTimer invalidate];
+        self.pollTimer = nil;
+        [self.gamepadLink invalidate];
+        self.gamepadLink = nil;
+    }
+}
+
+- (void)applySavedGroupTransforms {
+    CGFloat sc = MAX(0.7, MIN(1.4, self.controlScale));
+    UIView *groups[3] = { self.dpadGroup, self.rpadGroup, self.hotbarGroup };
+    for (int i = 0; i < 3; i++) {
+        UIView *g = groups[i];
+        NSString *key = g.accessibilityIdentifier;
+        if (!g || !key.length) continue;
+        NSArray<NSNumber *> *off = self.hudOffsets[key];
+        CGFloat dx = (off.count == 2) ? off[0].doubleValue : 0;
+        CGFloat dy = (off.count == 2) ? off[1].doubleValue : 0;
+        CGAffineTransform t = CGAffineTransformMakeTranslation(dx, dy);
+        g.transform = CGAffineTransformScale(t, sc, sc);
+    }
+}
+
+- (void)applyControlAppearance {
+    BOOL minimal = [self.controlPreset isEqualToString:@"minimal"];
+    BOOL gamepadOnly = [self.controlPreset isEqualToString:@"gamepad"];
+    self.controlsContainer.hidden = (!self.controlsVisible || gamepadOnly) && !self.editingHUD;
+    self.controlsContainer.alpha = self.editingHUD ? 1.0 : MAX(0.25, MIN(1.0, self.controlOpacity));
+    for (DDVirtualButton *b in self.allPadButtons) {
+        b.hidden = minimal && b.isSecondary && !self.editingHUD;
+        b.userInteractionEnabled = !self.editingHUD;
+    }
+    if (self.hotbarGroup) {
+        self.hotbarGroup.hidden = minimal && !self.editingHUD;
+    }
+    UIView *groups[3] = { self.dpadGroup, self.rpadGroup, self.hotbarGroup };
+    for (int i = 0; i < 3; i++) {
+        UIView *g = groups[i];
+        if (!g || !g.accessibilityIdentifier.length) continue;
+        g.layer.borderWidth = self.editingHUD ? 1.5 : 0.0;
+        g.layer.borderColor = self.editingHUD ? [DDAccentColor() colorWithAlphaComponent:0.9].CGColor : UIColor.clearColor.CGColor;
+        g.layer.cornerRadius = self.editingHUD ? 14 : 0;
+        g.backgroundColor = self.editingHUD ? [DDAccentColor() colorWithAlphaComponent:0.12] : UIColor.clearColor;
+    }
+    for (UIPanGestureRecognizer *p in self.editPanGestures) {
+        p.enabled = self.editingHUD;
+    }
+    [self applySavedGroupTransforms];
+}
+
+- (void)setEditingHUDMode:(BOOL)editing {
+    self.editingHUD = editing;
+    self.editBanner.hidden = !editing;
+    if (!editing) {
+        [NSUserDefaults.standardUserDefaults setObject:self.hudOffsets forKey:DDPrefHudLayoutOffsets];
+        [NSUserDefaults.standardUserDefaults setDouble:self.controlOpacity forKey:DDPrefControlOpacity];
+        [NSUserDefaults.standardUserDefaults setDouble:self.controlScale forKey:DDPrefControlScale];
+    } else {
+        DDSDLResetModifiers();
+    }
+    [self applyControlAppearance];
 }
 
 - (void)buildControls {
@@ -380,7 +538,6 @@
     self.controlsContainer.translatesAutoresizingMaskIntoConstraints = NO;
     self.controlsContainer.backgroundColor = UIColor.clearColor;
     self.controlsContainer.userInteractionEnabled = YES;
-    self.controlsContainer.hidden = !self.controlsVisible;
     [self.view addSubview:self.controlsContainer];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -390,55 +547,63 @@
         [self.controlsContainer.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
     ]];
 
-    // Left D-pad
-    UIView *dpad = [[DDPassthroughView alloc] initWithFrame:CGRectZero];
-    dpad.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.controlsContainer addSubview:dpad];
+    __weak typeof(self) weakSelf = self;
     CGFloat sz = 52, gap = 6;
+
+    // Left D-pad group
+    self.dpadGroup = [[DDPassthroughView alloc] initWithFrame:CGRectZero];
+    self.dpadGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.controlsContainer addSubview:self.dpadGroup];
+    [self attachDragHandle:self.dpadGroup key:@"dpad"];
     [NSLayoutConstraint activateConstraints:@[
-        [dpad.leadingAnchor constraintEqualToAnchor:self.controlsContainer.leadingAnchor constant:12],
-        [dpad.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12],
-        [dpad.widthAnchor constraintEqualToConstant:sz * 3 + gap * 2],
-        [dpad.heightAnchor constraintEqualToConstant:sz * 3 + gap * 2],
+        [self.dpadGroup.leadingAnchor constraintEqualToAnchor:self.controlsContainer.leadingAnchor constant:12],
+        [self.dpadGroup.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12],
+        [self.dpadGroup.widthAnchor constraintEqualToConstant:sz * 3 + gap * 2],
+        [self.dpadGroup.heightAnchor constraintEqualToConstant:sz * 3 + gap * 2],
     ]];
 
-    void (^place)(UIView *, DDVirtualButton *, int, int) = ^(UIView *parent, DDVirtualButton *b, int col, int row) {
+    DDVirtualButton *(^place)(UIView *, DDVirtualButton *, int, int, BOOL) = ^(UIView *parent, DDVirtualButton *b, int col, int row, BOOL secondary) {
         b.translatesAutoresizingMaskIntoConstraints = NO;
+        b.isSecondary = secondary;
+        b.onHaptic = ^{ [weakSelf triggerHaptic]; };
         [parent addSubview:b];
+        [weakSelf.allPadButtons addObject:b];
         [NSLayoutConstraint activateConstraints:@[
             [b.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor constant:col * (sz + gap)],
             [b.topAnchor constraintEqualToAnchor:parent.topAnchor constant:row * (sz + gap)],
             [b.widthAnchor constraintEqualToConstant:sz],
             [b.heightAnchor constraintEqualToConstant:sz],
         ]];
+        return b;
     };
 
-    place(dpad, [[DDVirtualButton alloc] initWithTitle:@"W" scancode:26 mouseButton:0], 1, 0);
-    place(dpad, [[DDVirtualButton alloc] initWithTitle:@"A" scancode:4 mouseButton:0], 0, 1);
-    DDVirtualButton *sneak = [[DDVirtualButton alloc] initWithTitle:@"SNK" scancode:225 mouseButton:0];
+    place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"W" scancode:26 mouseButton:0], 1, 0, NO);
+    place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"A" scancode:4 mouseButton:0], 0, 1, NO);
+    DDVirtualButton *sneak = place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"SNK" scancode:225 mouseButton:0], 1, 1, NO);
     sneak.toggleMode = YES;
-    place(dpad, sneak, 1, 1);
-    place(dpad, [[DDVirtualButton alloc] initWithTitle:@"D" scancode:7 mouseButton:0], 2, 1);
-    place(dpad, [[DDVirtualButton alloc] initWithTitle:@"S" scancode:22 mouseButton:0], 1, 2);
-    DDVirtualButton *sprint = [[DDVirtualButton alloc] initWithTitle:@"RUN" scancode:224 mouseButton:0];
+    place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"D" scancode:7 mouseButton:0], 2, 1, NO);
+    place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"S" scancode:22 mouseButton:0], 1, 2, NO);
+    DDVirtualButton *sprint = place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"RUN" scancode:224 mouseButton:0], 0, 0, YES);
     sprint.toggleMode = YES;
-    place(dpad, sprint, 0, 0);
+    place(self.dpadGroup, [[DDVirtualButton alloc] initWithTitle:@"SWAP" scancode:9 mouseButton:0], 2, 0, YES); // F key
 
-    // Right action pad
-    UIView *rpad = [[DDPassthroughView alloc] initWithFrame:CGRectZero];
-    rpad.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.controlsContainer addSubview:rpad];
+    // Right action pad group
+    self.rpadGroup = [[DDPassthroughView alloc] initWithFrame:CGRectZero];
+    self.rpadGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.controlsContainer addSubview:self.rpadGroup];
+    [self attachDragHandle:self.rpadGroup key:@"rpad"];
     [NSLayoutConstraint activateConstraints:@[
-        [rpad.trailingAnchor constraintEqualToAnchor:self.controlsContainer.trailingAnchor constant:-12],
-        [rpad.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12],
-        [rpad.widthAnchor constraintEqualToConstant:sz * 3 + gap * 2],
-        [rpad.heightAnchor constraintEqualToConstant:sz * 3 + gap * 2],
+        [self.rpadGroup.trailingAnchor constraintEqualToAnchor:self.controlsContainer.trailingAnchor constant:-12],
+        [self.rpadGroup.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12],
+        [self.rpadGroup.widthAnchor constraintEqualToConstant:sz * 3 + gap * 2],
+        [self.rpadGroup.heightAnchor constraintEqualToConstant:sz * 3 + gap * 2],
     ]];
-    place(rpad, [[DDVirtualButton alloc] initWithTitle:@"ATK" scancode:0 mouseButton:1], 0, 1);
-    place(rpad, [[DDVirtualButton alloc] initWithTitle:@"USE" scancode:0 mouseButton:3], 2, 1);
-    place(rpad, [[DDVirtualButton alloc] initWithTitle:@"JMP" scancode:44 mouseButton:0], 1, 2);
-    place(rpad, [[DDVirtualButton alloc] initWithTitle:@"INV" scancode:8 mouseButton:0], 1, 0);
-    place(rpad, [[DDVirtualButton alloc] initWithTitle:@"Q" scancode:20 mouseButton:0], 2, 2);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"ATK" scancode:0 mouseButton:1], 0, 1, NO);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"USE" scancode:0 mouseButton:3], 2, 1, NO);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"JMP" scancode:44 mouseButton:0], 1, 2, NO);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"INV" scancode:8 mouseButton:0], 1, 0, NO);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"Q" scancode:20 mouseButton:0], 2, 2, YES);
+    place(self.rpadGroup, [[DDVirtualButton alloc] initWithTitle:@"PICK" scancode:0 mouseButton:2], 0, 2, YES);
 
     // Hotbar strip (1..9 -> SDL scancodes 30..38)
     UIStackView *hotbar = [[UIStackView alloc] init];
@@ -451,17 +616,235 @@
                                                             scancode:30 + i
                                                          mouseButton:0];
         hb.layer.cornerRadius = 8;
+        hb.isSecondary = YES;
         hb.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+        hb.onHaptic = ^{ [weakSelf triggerHaptic]; };
+        [self.allPadButtons addObject:hb];
         [hotbar addArrangedSubview:hb];
     }
+    self.hotbarGroup = hotbar;
+    [self attachDragHandle:hotbar key:@"hotbar"];
     [self.controlsContainer addSubview:hotbar];
     [NSLayoutConstraint activateConstraints:@[
         [hotbar.centerXAnchor constraintEqualToAnchor:self.controlsContainer.centerXAnchor],
         [hotbar.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-8],
-        [hotbar.heightAnchor constraintEqualToConstant:30],
-        [hotbar.widthAnchor constraintEqualToConstant:290],
+        [hotbar.heightAnchor constraintEqualToConstant:32],
+        [hotbar.widthAnchor constraintEqualToConstant:296],
     ]];
 }
+
+- (void)buildEditBanner {
+    self.editBanner = [[UIView alloc] init];
+    self.editBanner.translatesAutoresizingMaskIntoConstraints = NO;
+    self.editBanner.backgroundColor = [DDSurfaceLow() colorWithAlphaComponent:0.94];
+    self.editBanner.layer.cornerRadius = 14;
+    self.editBanner.layer.borderWidth = 1;
+    self.editBanner.layer.borderColor = DDAccentColor().CGColor;
+    self.editBanner.hidden = YES;
+    [self.view addSubview:self.editBanner];
+
+    UIStackView *col = [[UIStackView alloc] init];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.spacing = 6;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.editBanner addSubview:col];
+
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"Kéo cụm D-Pad, Nút phải hoặc Hotbar để di chuyển";
+    hint.textColor = DDTextPrimary();
+    hint.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    hint.textAlignment = NSTextAlignmentCenter;
+    [col addArrangedSubview:hint];
+
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+    row.alignment = UIStackViewAlignmentCenter;
+
+    UILabel *opLbl = [[UILabel alloc] init];
+    opLbl.text = @"Mờ";
+    opLbl.textColor = DDTextSecondary();
+    opLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    UISlider *opS = [[UISlider alloc] init];
+    opS.minimumValue = 0.3f;
+    opS.maximumValue = 1.0f;
+    opS.value = (float)self.controlOpacity;
+    opS.minimumTrackTintColor = DDAccentColor();
+    [opS addTarget:self action:@selector(editOpacityChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UILabel *scLbl = [[UILabel alloc] init];
+    scLbl.text = @"Cỡ";
+    scLbl.textColor = DDTextSecondary();
+    scLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    UISlider *scS = [[UISlider alloc] init];
+    scS.minimumValue = 0.75f;
+    scS.maximumValue = 1.30f;
+    scS.value = (float)self.controlScale;
+    scS.minimumTrackTintColor = DDAccentColor();
+    [scS addTarget:self action:@selector(editScaleChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [row addArrangedSubview:opLbl];
+    [row addArrangedSubview:opS];
+    [row addArrangedSubview:scLbl];
+    [row addArrangedSubview:scS];
+    [col addArrangedSubview:row];
+
+    UIStackView *btns = [[UIStackView alloc] init];
+    btns.axis = UILayoutConstraintAxisHorizontal;
+    btns.spacing = 8;
+    btns.distribution = UIStackViewDistributionFillEqually;
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    [reset setTitle:@"Đặt lại" forState:UIControlStateNormal];
+    [reset setTitleColor:DDErrorColor() forState:UIControlStateNormal];
+    reset.backgroundColor = DDSurfaceHigh();
+    reset.layer.cornerRadius = 8;
+    [reset addTarget:self action:@selector(resetHudLayoutTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    [done setTitle:@"Lưu & Xong" forState:UIControlStateNormal];
+    [done setTitleColor:DDOnAccentColor() forState:UIControlStateNormal];
+    done.backgroundColor = DDAccentColor();
+    done.layer.cornerRadius = 8;
+    [done addTarget:self action:@selector(doneHudEditTapped) forControlEvents:UIControlEventTouchUpInside];
+    [btns addArrangedSubview:reset];
+    [btns addArrangedSubview:done];
+    [col addArrangedSubview:btns];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.editBanner.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.editBanner.topAnchor constraintEqualToAnchor:safe.topAnchor constant:46],
+        [self.editBanner.widthAnchor constraintEqualToConstant:340],
+        [col.leadingAnchor constraintEqualToAnchor:self.editBanner.leadingAnchor constant:12],
+        [col.trailingAnchor constraintEqualToAnchor:self.editBanner.trailingAnchor constant:-12],
+        [col.topAnchor constraintEqualToAnchor:self.editBanner.topAnchor constant:10],
+        [col.bottomAnchor constraintEqualToAnchor:self.editBanner.bottomAnchor constant:-10],
+    ]];
+}
+
+- (void)editOpacityChanged:(UISlider *)s {
+    self.controlOpacity = s.value;
+    self.controlsContainer.alpha = s.value;
+}
+
+- (void)editScaleChanged:(UISlider *)s {
+    self.controlScale = s.value;
+    [self applySavedGroupTransforms];
+}
+
+- (void)resetHudLayoutTapped {
+    [self.hudOffsets removeAllObjects];
+    self.controlOpacity = 0.85;
+    self.controlScale = 1.0;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:DDPrefHudLayoutOffsets];
+    [self applyControlAppearance];
+}
+
+- (void)doneHudEditTapped {
+    [self setEditingHUDMode:NO];
+}
+
+- (void)buildPauseMenu {
+    self.pauseMenu = [[UIView alloc] init];
+    self.pauseMenu.translatesAutoresizingMaskIntoConstraints = NO;
+    self.pauseMenu.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.58];
+    self.pauseMenu.hidden = YES;
+    [self.view addSubview:self.pauseMenu];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = DDSurfaceLow();
+    card.layer.cornerRadius = 16;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = DDOutlineColor().CGColor;
+    [self.pauseMenu addSubview:card];
+
+    UIStackView *col = [[UIStackView alloc] init];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.spacing = 8;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:col];
+
+    UILabel *t = [[UILabel alloc] init];
+    t.text = @"Menu nhanh · DroidDirect";
+    t.textColor = DDTextPrimary();
+    t.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    t.textAlignment = NSTextAlignmentCenter;
+    [col addArrangedSubview:t];
+
+    UIButton *(^item)(NSString *, UIColor *, UIColor *, SEL) = ^(NSString *title, UIColor *bg, UIColor *fg, SEL act) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:title forState:UIControlStateNormal];
+        [b setTitleColor:fg forState:UIControlStateNormal];
+        b.backgroundColor = bg;
+        b.layer.cornerRadius = 10;
+        b.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+        [b.heightAnchor constraintEqualToConstant:36].active = YES;
+        [b addTarget:self action:act forControlEvents:UIControlEventTouchUpInside];
+        return b;
+    };
+
+    UISegmentedControl *presetSeg = [[UISegmentedControl alloc] initWithItems:@[ @"Đầy đủ", @"Tối giản", @"Tay cầm" ]];
+    presetSeg.selectedSegmentIndex = [self.controlPreset isEqualToString:@"minimal"] ? 1 : ([self.controlPreset isEqualToString:@"gamepad"] ? 2 : 0);
+    [presetSeg addTarget:self action:@selector(hudPresetChanged:) forControlEvents:UIControlEventValueChanged];
+    [col addArrangedSubview:presetSeg];
+
+    [col addArrangedSubview:item(@"Chỉnh vị trí / cỡ nút", DDAccentContainer(), DDAccentColor(), @selector(openHudEditFromMenu))];
+    [col addArrangedSubview:item(@"Bật / Tắt rung phản hồi", DDSurfaceHigh(), DDTextPrimary(), @selector(toggleHapticsFromMenu))];
+    [col addArrangedSubview:item(@"Dọn bộ nhớ đệm ngay", DDSurfaceHigh(), DDTextPrimary(), @selector(trimMemFromMenu))];
+    [col addArrangedSubview:item(@"Tiếp tục chơi", DDAccentColor(), DDOnAccentColor(), @selector(resumeFromMenu))];
+    [col addArrangedSubview:item(@"Thoát game (ESC)", DDSurfaceHigh(), DDErrorColor(), @selector(sendEscFromMenu))];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.pauseMenu.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.pauseMenu.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.pauseMenu.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.pauseMenu.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [card.centerXAnchor constraintEqualToAnchor:self.pauseMenu.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.pauseMenu.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:280],
+        [col.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [col.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [col.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [col.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+    ]];
+}
+
+- (void)hudPresetChanged:(UISegmentedControl *)s {
+    NSArray<NSString *> *vals = @[ @"standard", @"minimal", @"gamepad" ];
+    self.controlPreset = vals[s.selectedSegmentIndex];
+    [NSUserDefaults.standardUserDefaults setObject:self.controlPreset forKey:DDPrefControlPreset];
+    [self applyControlAppearance];
+}
+
+- (void)openHudEditFromMenu {
+    self.pauseMenu.hidden = YES;
+    [self setEditingHUDMode:YES];
+}
+
+- (void)toggleHapticsFromMenu {
+    self.hapticsEnabled = !self.hapticsEnabled;
+    [NSUserDefaults.standardUserDefaults setBool:self.hapticsEnabled forKey:DDPrefHapticsEnabled];
+    if (self.hapticsEnabled) [self triggerHaptic];
+    DDLogf(@"[HUD] Haptics %@", self.hapticsEnabled ? @"ON" : @"OFF");
+}
+
+- (void)trimMemFromMenu {
+    DDTrimMemoryCaches(YES);
+    self.pauseMenu.hidden = YES;
+}
+
+- (void)resumeFromMenu {
+    self.pauseMenu.hidden = YES;
+}
+
+- (void)sendEscFromMenu {
+    self.pauseMenu.hidden = YES;
+    DDSDLSendKey(41, 1);
+    DDSDLSendKey(41, 0);
+}
+
+// MARK: - Top Bar & Overlays
 
 - (void)buildTopBar {
     UIScrollView *bar = [[UIScrollView alloc] initWithFrame:CGRectZero];
@@ -502,6 +885,9 @@
 
     __weak typeof(self) weakSelf = self;
     pill(@"ESC", 41, nil);
+    pill(@"MENU", 0, ^{
+        weakSelf.pauseMenu.hidden = !weakSelf.pauseMenu.hidden;
+    });
     pill(@"CHAT", 0, ^{
         DDSDLSendKey(23, 1);
         DDSDLSendKey(23, 0);
@@ -516,7 +902,7 @@
     pill(@"TAB", 43, nil);
     pill(@"HUD", 0, ^{
         weakSelf.controlsVisible = !weakSelf.controlsVisible;
-        weakSelf.controlsContainer.hidden = !weakSelf.controlsVisible;
+        [weakSelf applyControlAppearance];
     });
     pill(@"LOG", 0, ^{
         weakSelf.logDrawer.hidden = !weakSelf.logDrawer.hidden;
@@ -599,7 +985,7 @@
     [col addArrangedSubview:self.bootLogView];
 
     self.bootCloseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.bootCloseBtn setTitle:@"Quay lại launcher" forState:UIControlStateNormal];
+    [self.bootCloseBtn setTitle:@"Quay lại launcher (mở lại app để chơi tiếp)" forState:UIControlStateNormal];
     [self.bootCloseBtn setTitleColor:DDOnAccentColor() forState:UIControlStateNormal];
     self.bootCloseBtn.backgroundColor = DDAccentColor();
     self.bootCloseBtn.layer.cornerRadius = 10;
@@ -618,7 +1004,122 @@
     ]];
 }
 
-// Allow taps on empty areas of controlsContainer to pass through to touchSurface.
+// MARK: - MFi / Xbox / PlayStation Controller (GameController.framework)
+
+- (void)setupGameControllers {
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(controllerConnected:)
+                                               name:GCControllerDidConnectNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(controllerDisconnected:)
+                                               name:GCControllerDidDisconnectNotification object:nil];
+    if (GCController.controllers.firstObject) {
+        [self bindController:GCController.controllers.firstObject];
+    }
+}
+
+- (void)controllerConnected:(NSNotification *)note {
+    GCController *c = note.object;
+    if ([c isKindOfClass:[GCController class]]) {
+        [self bindController:c];
+    }
+}
+
+- (void)controllerDisconnected:(NSNotification *)note {
+    if (note.object == self.activeGamepad) {
+        self.activeGamepad = nil;
+        [self.gamepadLink invalidate];
+        self.gamepadLink = nil;
+        DDSDLResetModifiers();
+        DDLogf(@"[Gamepad] Disconnected");
+    }
+}
+
+- (void)bindController:(GCController *)c {
+    GCExtendedGamepad *gp = c.extendedGamepad;
+    if (!gp) return;
+    self.activeGamepad = c;
+    DDLogf(@"[Gamepad] Connected: %@", c.vendorName ?: @"Controller");
+    __weak typeof(self) weakSelf = self;
+
+    gp.buttonA.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(44, pressed ? 1 : 0); // Space (Jump)
+    };
+    gp.buttonB.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(DDSDLIsMouseGrabbed() ? 225 : 41, pressed ? 1 : 0); // Sneak or Esc
+    };
+    gp.buttonX.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(20, pressed ? 1 : 0); // Q (Drop)
+    };
+    gp.buttonY.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(8, pressed ? 1 : 0); // E (Inventory)
+    };
+    gp.leftShoulder.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        if (pressed) DDSDLSendWheel(0, 1.0);
+    };
+    gp.rightShoulder.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        if (pressed) DDSDLSendWheel(0, -1.0);
+    };
+    gp.buttonMenu.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(41, pressed ? 1 : 0); // Esc
+    };
+    gp.leftThumbstickButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(224, pressed ? 1 : 0); // Sprint
+    };
+    gp.dpad.up.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(62, pressed ? 1 : 0); // F5
+    };
+    gp.dpad.down.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(9, pressed ? 1 : 0); // F (swap offhand)
+    };
+    gp.dpad.left.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        DDSDLSendKey(60, pressed ? 1 : 0); // F3
+    };
+    gp.dpad.right.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+        if (pressed) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DDSDLSendKey(23, 1);
+                DDSDLSendKey(23, 0);
+                [weakSelf.kbField becomeFirstResponder];
+            });
+        }
+    };
+
+    if (!self.gamepadLink) {
+        self.gamepadLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(pollGamepadAxes)];
+        [self.gamepadLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    }
+}
+
+static void DDSyncBoolKey(BOOL *state, BOOL next, int scancode) {
+    if (*state == next) return;
+    *state = next;
+    DDSDLSendKey(scancode, next ? 1 : 0);
+}
+
+- (void)pollGamepadAxes {
+    GCExtendedGamepad *gp = self.activeGamepad.extendedGamepad;
+    if (!gp || !self.bootOverlay.hidden) return;
+    float lx = gp.leftThumbstick.xAxis.value;
+    float ly = gp.leftThumbstick.yAxis.value;
+    DDSyncBoolKey(&_gpW, ly > 0.35f, 26);
+    DDSyncBoolKey(&_gpS, ly < -0.35f, 22);
+    DDSyncBoolKey(&_gpD, lx > 0.35f, 7);
+    DDSyncBoolKey(&_gpA, lx < -0.35f, 4);
+
+    BOOL atk = gp.rightTrigger.value > 0.4f;
+    if (atk != self.gpAtk) { self.gpAtk = atk; DDSDLSendMouseButton(1, atk); }
+    BOOL use = gp.leftTrigger.value > 0.4f;
+    if (use != self.gpUse) { self.gpUse = use; DDSDLSendMouseButton(3, use); }
+
+    float rx = gp.rightThumbstick.xAxis.value;
+    float ry = gp.rightThumbstick.yAxis.value;
+    if (fabsf(rx) > 0.14f || fabsf(ry) > 0.14f) {
+        CGFloat mult = MAX(0.4, MIN(3.0, self.touchSurface.sensitivity)) * 12.0;
+        DDSDLSendCursorDelta(rx * fabsf(rx) * mult, -ry * fabsf(ry) * mult);
+    }
+}
+
+// MARK: - Polling & SDL Window Adoption
+
 - (void)startPollTimer {
     __weak typeof(self) weakSelf = self;
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
@@ -633,6 +1134,7 @@
         NSInteger used = DDMemoryFootprintMB();
         NSInteger avail = DDAvailableMemoryMB();
         self.ramPill.text = [NSString stringWithFormat:@" %ldM · còn %ldM ", (long)used, (long)avail];
+        self.ramPill.textColor = (avail > 0 && avail < 350) ? DDErrorColor() : [UIColor colorWithWhite:0.92 alpha:0.88];
     }
 }
 
@@ -655,13 +1157,17 @@
         if (!sdlView) continue;
 
         if (sdlView.superview != self.surfaceHost) {
-            DDLogf(@"[SDL3] Adopting %@ view into surfaceHost", cls);
+            DDLogf(@"[SDL3] Adopting %@ view into surfaceHost (bounds=%.0fx%.0f)",
+                   cls, self.surfaceHost.bounds.size.width, self.surfaceHost.bounds.size.height);
             [sdlView removeFromSuperview];
             sdlView.frame = self.surfaceHost.bounds;
             sdlView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             sdlView.userInteractionEnabled = NO;
             [self.surfaceHost insertSubview:sdlView atIndex:0];
             self.adoptedSDLView = sdlView;
+            [self requestLandscapeIfNeeded];
+        } else if (!CGRectEqualToRect(sdlView.frame, self.surfaceHost.bounds)) {
+            sdlView.frame = self.surfaceHost.bounds;
         }
         if (!w.hidden) {
             w.hidden = YES;
@@ -692,7 +1198,25 @@
 
 - (void)onGameDidExit:(NSNotification *)note {
     NSInteger code = [note.object integerValue];
-    [self showFailure:[NSString stringWithFormat:@"Tiến trình JVM đã kết thúc (mã %ld). Kiểm tra log bên dưới.", (long)code]];
+    DDCrashAnalysis *crash = DDAnalyzeLogText(DDCurrentLogSnapshot());
+    NSString *msg;
+    if (code == 0 && !crash) {
+        msg = @"Game đã thoát bình thường (mã 0). Do giới hạn OpenJDK (1 JVM mỗi tiến trình), hãy vuốt đóng app và mở lại khi muốn chơi phiên mới.";
+        self.bootTitle.text = @"Đã thoát Minecraft";
+        self.bootStatus.textColor = DDSuccessColor();
+    } else if (crash) {
+        msg = [NSString stringWithFormat:@"%@ (mã %ld)\n→ %@", crash.title, (long)code, crash.suggestion];
+        self.bootTitle.text = @"Game đã dừng";
+        self.bootStatus.textColor = DDErrorColor();
+    } else {
+        msg = [NSString stringWithFormat:@"Tiến trình JVM đã kết thúc (mã %ld). Kiểm tra log bên dưới.", (long)code];
+        self.bootTitle.text = @"Game đã dừng";
+        self.bootStatus.textColor = DDErrorColor();
+    }
+    self.bootOverlay.hidden = NO;
+    self.bootStatus.text = msg;
+    self.bootCloseBtn.hidden = NO;
+    [self onLogUpdated];
 }
 
 - (void)showFailure:(NSString *)msg {
@@ -707,6 +1231,8 @@
 - (void)closeTapped {
     [self.pollTimer invalidate];
     self.pollTimer = nil;
+    [self.gamepadLink invalidate];
+    self.gamepadLink = nil;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 

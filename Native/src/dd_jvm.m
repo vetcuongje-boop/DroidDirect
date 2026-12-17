@@ -61,7 +61,7 @@ DDPreflightReport *DDRunPreflight(NSString *versionId, NSString *backend) {
 
     NSString *jli = DDResolvedLibJLIPath();
     [checks addObject:DDMakeCheck(@"Java 25 (libjli.dylib)", jli.length > 0, YES,
-                                  jli.length ? jli : @"Thiếu java-runtime trong .app")];
+                                  jli.length ? @"Sẵn sàng" : @"Thiếu java-runtime trong .app")];
 
     NSString *shims = DDShimsJarPath();
     [checks addObject:DDMakeCheck(@"DroidDirectShims.jar", shims.length > 0, YES,
@@ -76,32 +76,47 @@ DDPreflightReport *DDRunPreflight(NSString *versionId, NSString *backend) {
         @"libopenal.dylib",
         @"libfreetype.dylib",
     ];
+    NSInteger coreMissing = 0;
     for (NSString *name in coreLibs) {
         NSString *p = fw ? [fw stringByAppendingPathComponent:name] : nil;
-        BOOL ok = p && [fm fileExistsAtPath:p];
-        [checks addObject:DDMakeCheck(name, ok, YES, ok ? @"OK" : @"Thiếu trong Frameworks/")];
+        if (!(p && [fm fileExistsAtPath:p])) {
+            coreMissing++;
+            [checks addObject:DDMakeCheck(name, NO, YES, @"Thiếu trong Frameworks/")];
+        }
+    }
+    if (coreMissing == 0) {
+        [checks addObject:DDMakeCheck(@"Core natives (SDL3/LWJGL 3.4.3/AL/FT)", YES, YES, @"Đủ 7/7 thư viện")];
     }
 
     if (useOpenGL) {
-        NSString *mg = fw ? [fw stringByAppendingPathComponent:@"libmobileglues.dylib"] : nil;
-        BOOL ok = mg && [fm fileExistsAtPath:mg];
-        [checks addObject:DDMakeCheck(@"libmobileglues.dylib (OpenGL)", ok, YES,
-                                      ok ? @"OK" : @"Thiếu — hãy chuyển sang Vulkan hoặc thêm MobileGlues")];
+        BOOL mgOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libmobileglues.dylib"]];
+        BOOL eglOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libEGL.framework/libEGL"]];
+        BOOL glesOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libGLESv2.framework/libGLESv2"]];
+        [checks addObject:DDMakeCheck(@"libmobileglues.dylib (OpenGL)", mgOk, YES,
+                                      mgOk ? @"OK" : @"Thiếu — hãy chuyển sang Vulkan hoặc dùng bản .tipa full")];
+        [checks addObject:DDMakeCheck(@"ANGLE Metal (libEGL + libGLESv2)", eglOk && glesOk, YES,
+                                      (eglOk && glesOk) ? @"OK (min iOS 16.0)" : @"Thiếu framework ANGLE trong Frameworks/")];
+        // MC 26.2+ NativeLibrariesBootstrap still loads spirv-cross/shaderc unconditionally on startup.
+        BOOL spOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libspirv-cross.dylib"]];
+        if (!spOk) {
+            [checks addObject:DDMakeCheck(@"libspirv-cross.dylib", NO, NO, @"Khuyến nghị có sẵn (MC 26.3 bootstrap)")];
+        }
     } else {
-        NSString *mvk = fw ? [fw stringByAppendingPathComponent:@"libMoltenVK.dylib"] : nil;
-        BOOL mvkOk = mvk && [fm fileExistsAtPath:mvk];
-        [checks addObject:DDMakeCheck(@"libMoltenVK.dylib (Vulkan 1.4)", mvkOk, YES,
+        BOOL mvkOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libMoltenVK.dylib"]];
+        [checks addObject:DDMakeCheck(@"libMoltenVK.dylib (Vulkan 1.4.2)", mvkOk, YES,
                                       mvkOk ? @"OK" : @"Thiếu MoltenVK v1.4.2")];
 
-        NSString *sc = fw ? [fw stringByAppendingPathComponent:@"libshaderc.dylib"] : nil;
-        BOOL scOk = sc && [fm fileExistsAtPath:sc];
+        BOOL scOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libshaderc.dylib"]];
         [checks addObject:DDMakeCheck(@"libshaderc.dylib (v2026.4)", scOk, YES,
                                       scOk ? @"OK" : @"Thiếu — build từ GitHub Actions 'Build iOS'")];
 
-        NSString *sp = fw ? [fw stringByAppendingPathComponent:@"libspirv-cross.dylib"] : nil;
-        BOOL spOk = sp && [fm fileExistsAtPath:sp];
+        BOOL spOk = fw && [fm fileExistsAtPath:[fw stringByAppendingPathComponent:@"libspirv-cross.dylib"]];
         [checks addObject:DDMakeCheck(@"libspirv-cross.dylib", spOk, YES,
                                       spOk ? @"OK" : @"Thiếu — build từ GitHub Actions 'Build iOS'")];
+
+        if (DDHasMobileGluesSupport()) {
+            [checks addObject:DDMakeCheck(@"MobileGlues (OpenGL/Shader dự phòng)", YES, NO, @"Sẵn sàng nếu bật trong Cài đặt")];
+        }
     }
 
     BOOL installed = DDIsVersionInstalled(versionId);
@@ -158,10 +173,26 @@ static NSDictionary *_Nullable DDLoadMergedVersionJSON(NSString *versionId, NSEr
 
     NSMutableDictionary *merged = [parent mutableCopy];
     [merged addEntriesFromDictionary:ver];
+
     NSMutableArray *libs = [NSMutableArray array];
     if ([ver[@"libraries"] isKindOfClass:[NSArray class]]) [libs addObjectsFromArray:ver[@"libraries"]];
     if ([parent[@"libraries"] isKindOfClass:[NSArray class]]) [libs addObjectsFromArray:parent[@"libraries"]];
     merged[@"libraries"] = libs;
+
+    // Preserve extra JVM arguments from child modloader JSON (e.g. Fabric -DFabricMcEmu).
+    NSMutableArray *extraJvm = [NSMutableArray array];
+    if ([parent[@"_dd_extra_jvm"] isKindOfClass:[NSArray class]]) [extraJvm addObjectsFromArray:parent[@"_dd_extra_jvm"]];
+    NSArray *childJvm = [ver[@"arguments"] isKindOfClass:[NSDictionary class]] ? ver[@"arguments"][@"jvm"] : nil;
+    if ([childJvm isKindOfClass:[NSArray class]]) {
+        for (id tok in childJvm) {
+            if ([tok isKindOfClass:[NSString class]]) {
+                NSString *s = (NSString *)tok;
+                if ([s containsString:@"${"] || [s isEqualToString:@"-XstartOnFirstThread"]) continue;
+                [extraJvm addObject:s];
+            }
+        }
+    }
+    merged[@"_dd_extra_jvm"] = extraJvm;
     if (!merged[@"jar"]) merged[@"jar"] = parent[@"jar"] ?: parentId;
     return merged;
 }
@@ -174,18 +205,6 @@ static NSString *DDMavenArtifactKey(NSString *name) {
     return name;
 }
 
-static NSString *_Nullable DDMavenRelativePath(NSString *name) {
-    NSArray<NSString *> *parts = [name componentsSeparatedByString:@":"];
-    if (parts.count < 3) return nil;
-    NSString *group = [parts[0] stringByReplacingOccurrencesOfString:@"." withString:@"/"];
-    NSString *artifact = parts[1];
-    NSString *version = parts[2];
-    if (parts.count >= 4) {
-        return [NSString stringWithFormat:@"%@/%@/%@/%@-%@-%@.jar", group, artifact, version, artifact, version, parts[3]];
-    }
-    return [NSString stringWithFormat:@"%@/%@/%@/%@-%@.jar", group, artifact, version, artifact, version];
-}
-
 static NSString *DDBuildClasspath(NSString *versionId, NSDictionary *ver, NSInteger *outMissingLibs) {
     NSMutableArray<NSString *> *entries = [NSMutableArray array];
     NSMutableSet<NSString *> *seenGA = [NSMutableSet set];
@@ -196,7 +215,7 @@ static NSString *DDBuildClasspath(NSString *versionId, NSDictionary *ver, NSInte
     NSString *shims = DDShimsJarPath();
     if (shims.length) [entries addObject:shims];
 
-    // 2. Libraries (first-seen wins so child/modloader JSON overrides parent).
+    // 2. Libraries (first-seen wins so Fabric/modloader JSON overrides parent).
     for (NSDictionary *lib in ver[@"libraries"]) {
         if (!DDShouldIncludeMojangLibrary(lib)) continue;
         NSString *name = lib[@"name"] ?: @"";
@@ -225,13 +244,102 @@ static NSString *DDBuildClasspath(NSString *versionId, NSDictionary *ver, NSInte
     return [entries componentsJoinedByString:@":"];
 }
 
-static void DDSyncOptionsTxt(NSString *mcDir, NSString *backend) {
+void DDWriteMobileGluesConfig(BOOL forceClearCache) {
+    NSString *dir = DDMobileGluesDir();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+
+    BOOL compute = [ud boolForKey:DDPrefMgComputeShader];
+    NSInteger cacheMB = [ud integerForKey:DDPrefMgCacheMB];
+    if (cacheMB < 0 || cacheMB > 256) cacheMB = 64;
+    NSInteger fsr1 = [ud integerForKey:DDPrefMgFsr1];
+    if (fsr1 < 0 || fsr1 > 4) fsr1 = 0;
+
+    // Disable GL_ARB_direct_state_access on ANGLE Metal ES 3.0 so Iris/Sodium
+    // stay on native glFramebufferTexture2D rather than dropping hand/FBO attachments.
+    NSDictionary *cfg = @{
+        @"enableExtDirectStateAccess": @0,
+        @"enableExtComputeShader": compute ? @1 : @0,
+        @"maxGlslCacheSize": @(cacheMB),
+        @"fsr1Setting": @(fsr1),
+        @"enableNoError": @0,
+        @"angleDepthClearFixMode": @0,
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) {
+        [data writeToFile:[dir stringByAppendingPathComponent:@"config.json"] atomically:YES];
+    }
+
+    // MobileGlues keys GLSL cache entries only by source SHA-256; drop stale cache
+    // whenever libmobileglues.dylib changes or the user requests a reset.
+    NSString *fw = DDResolvedFrameworksDir();
+    NSString *dylib = fw ? [fw stringByAppendingPathComponent:@"libmobileglues.dylib"] : nil;
+    NSString *stampPath = [dir stringByAppendingPathComponent:@"translator.stamp"];
+    NSString *mark = @"none";
+    if (dylib.length) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:dylib error:nil];
+        if (attrs) {
+            mark = [NSString stringWithFormat:@"%llu-%.0f", attrs.fileSize, attrs.fileModificationDate.timeIntervalSince1970];
+        }
+    }
+    NSString *prevMark = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+    if (forceClearCache || ![prevMark isEqualToString:mark]) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:@"glsl_cache.tmp"] error:nil];
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:@"glsl_cache"] error:nil];
+        [mark writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        DDLogf(@"[MobileGlues] Cleared GLSL cache (stamp=%@)", mark);
+    }
+}
+
+NSString *DDPerfPresetDisplayName(NSString *presetId) {
+    if ([presetId isEqualToString:@"ultra_fps"]) return @"Siêu mượt (XS Max)";
+    if ([presetId isEqualToString:@"quality"]) return @"Đẹp";
+    if ([presetId isEqualToString:@"shader"]) return @"Shader (MobileGlues)";
+    return @"Cân bằng";
+}
+
+void DDApplyPerfPreset(NSString *presetId, BOOL overwriteOptionsTxt) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSString *pid = presetId.length ? presetId : @"balanced";
+    [ud setObject:pid forKey:DDPrefPerfPreset];
+
+    if ([pid isEqualToString:@"ultra_fps"]) {
+        [ud setInteger:5 forKey:DDPrefRenderDistance];
+        [ud setObject:@"vulkan" forKey:DDPrefBackend];
+        [ud setInteger:DDRecommendedMaxHeapMBForBackend(@"vulkan") forKey:DDPrefRamMB];
+    } else if ([pid isEqualToString:@"quality"]) {
+        [ud setInteger:8 forKey:DDPrefRenderDistance];
+        [ud setObject:@"vulkan" forKey:DDPrefBackend];
+    } else if ([pid isEqualToString:@"shader"]) {
+        [ud setInteger:4 forKey:DDPrefRenderDistance];
+        if (DDHasMobileGluesSupport()) {
+            [ud setObject:@"opengl" forKey:DDPrefBackend];
+            [ud setInteger:DDRecommendedMaxHeapMBForBackend(@"opengl") forKey:DDPrefRamMB];
+        }
+    } else {
+        [ud setInteger:6 forKey:DDPrefRenderDistance];
+    }
+
+    DDProfile *active = DDProfileManager.shared.activeProfile;
+    if (active) {
+        active.perfPreset = pid;
+        active.backend = [ud stringForKey:DDPrefBackend] ?: active.backend;
+        [DDProfileManager.shared save];
+    }
+    if (overwriteOptionsTxt) {
+        DDSyncOptionsTxtForGameDir(DDActiveGameDir(), [ud stringForKey:DDPrefBackend] ?: @"vulkan", YES);
+    }
+}
+
+void DDSyncOptionsTxtForGameDir(NSString *mcDir, NSString *backend, BOOL forcePresetValues) {
+    DDEnsureGameDirLayout(mcDir);
     NSString *path = [mcDir stringByAppendingPathComponent:@"options.txt"];
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSInteger rd = [ud integerForKey:DDPrefRenderDistance];
     if (rd < 2 || rd > 32) rd = 6;
     NSInteger guiScale = [ud integerForKey:DDPrefGuiScale];
     if (guiScale < 0 || guiScale > 6) guiScale = 0;
+    NSString *preset = [ud stringForKey:DDPrefPerfPreset] ?: @"balanced";
 
     BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:path];
     NSMutableArray<NSString *> *order = [NSMutableArray array];
@@ -251,14 +359,14 @@ static void DDSyncOptionsTxt(NSString *mcDir, NSString *backend) {
         if (!kv[k]) [order addObject:k];
         kv[k] = v;
     };
-    void (^setDefault)(NSString *, NSString *) = ^(NSString *k, NSString *v) {
-        if (!kv[k]) {
-            [order addObject:k];
+    void (^setPreset)(NSString *, NSString *) = ^(NSString *k, NSString *v) {
+        if (forcePresetValues || !kv[k]) {
+            if (!kv[k]) [order addObject:k];
             kv[k] = v;
         }
     };
 
-    // Always force iOS-safe rendering/focus keys.
+    // Always force iOS-safe rendering/focus keys (unquoted Mojang options.txt values).
     setKey(@"mipmapLevels", @"0");
     setKey(@"fullscreen", @"false");
     setKey(@"pauseOnLostFocus", @"false");
@@ -274,14 +382,47 @@ static void DDSyncOptionsTxt(NSString *mcDir, NSString *backend) {
         setKey(@"preferredGraphicsBackend", @"default");
     }
 
-    // Friendly 4 GB XS Max defaults on first creation (user can adjust in-game later).
-    setDefault(@"simulationDistance", [NSString stringWithFormat:@"%ld", (long)MIN(rd, 5)]);
-    setDefault(@"maxFps", @"60");
-    setDefault(@"graphicsMode", @"0");
-    setDefault(@"entityShadows", @"false");
-    setDefault(@"renderClouds", @"fast");
-    setDefault(@"onboardAccessibility", @"false");
-    setDefault(@"tutorialStep", @"none");
+    if ([preset isEqualToString:@"ultra_fps"]) {
+        setPreset(@"simulationDistance", @"4");
+        setPreset(@"graphicsMode", @"0");
+        setPreset(@"entityShadows", @"false");
+        setPreset(@"renderClouds", @"false");
+        setPreset(@"particles", @"2");
+        setPreset(@"ao", @"false");
+        setPreset(@"entityDistanceScaling", @"0.65");
+        setPreset(@"biomeBlendRadius", @"1");
+    } else if ([preset isEqualToString:@"quality"]) {
+        setPreset(@"simulationDistance", [NSString stringWithFormat:@"%ld", (long)MIN(rd, 6)]);
+        setPreset(@"graphicsMode", @"1");
+        setPreset(@"entityShadows", @"true");
+        setPreset(@"renderClouds", @"fast");
+        setPreset(@"particles", @"0");
+        setPreset(@"ao", @"true");
+        setPreset(@"entityDistanceScaling", @"1.0");
+        setPreset(@"biomeBlendRadius", @"3");
+    } else if ([preset isEqualToString:@"shader"]) {
+        setPreset(@"simulationDistance", @"4");
+        setPreset(@"graphicsMode", @"0");
+        setPreset(@"entityShadows", @"false");
+        setPreset(@"renderClouds", @"false");
+        setPreset(@"particles", @"1");
+        setPreset(@"entityDistanceScaling", @"0.75");
+    } else {
+        setPreset(@"simulationDistance", [NSString stringWithFormat:@"%ld", (long)MIN(rd, 5)]);
+        setPreset(@"graphicsMode", @"0");
+        setPreset(@"entityShadows", @"false");
+        setPreset(@"renderClouds", @"fast");
+        setPreset(@"particles", @"1");
+        setPreset(@"ao", @"true");
+        setPreset(@"entityDistanceScaling", @"0.75");
+        setPreset(@"biomeBlendRadius", @"2");
+    }
+
+    NSInteger screenHz = UIScreen.mainScreen.maximumFramesPerSecond;
+    if (screenHz < 30 || screenHz > 240) screenHz = 60;
+    setPreset(@"maxFps", [NSString stringWithFormat:@"%ld", (long)MIN(screenHz, 120)]);
+    setPreset(@"onboardAccessibility", @"false");
+    setPreset(@"tutorialStep", @"none");
 
     NSMutableString *out = [NSMutableString string];
     for (NSString *k in order) {
@@ -318,8 +459,9 @@ static void DDStartMemoryWatcher(void) {
         while (atomic_load(&gJVMRunning)) {
             NSInteger avail = DDAvailableMemoryMB();
             NSInteger used = DDMemoryFootprintMB();
-            if (avail > 0 && avail < 300) {
+            if (avail > 0 && avail < 280) {
                 DDLogf(@"[Mem] LOW MEMORY warning: footprint=%ld MB, available=%ld MB", (long)used, (long)avail);
+                DDTrimMemoryCaches(YES);
             } else if (ticks % 6 == 0) {
                 DDLogf(@"[Mem] footprint=%ld MB, available=%ld MB", (long)used, (long)avail);
             }
@@ -366,6 +508,8 @@ static void *DDJVMThreadMain(void *ctx) {
 }
 
 BOOL DDLaunchMinecraft(NSString *versionId,
+                       NSString *_Nullable gameDir,
+                       NSInteger overrideRamMB,
                        DDAccount *account,
                        NSString *backend,
                        NSError **outError) {
@@ -406,14 +550,39 @@ BOOL DDLaunchMinecraft(NSString *versionId,
         DDLogf(@"[JVM] Warning: %ld library jar(s) missing; consider re-verifying version", (long)missingLibs);
     }
 
-    // Bootstrap SDL3 on the main thread before spawning JVM so UIKit_VideoInit
-    // and SDL_SetMainReady run safely on the main thread.
+    BOOL useOpenGL = [backend isEqualToString:@"opengl"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *mgPath = [fw stringByAppendingPathComponent:@"libmobileglues.dylib"];
+    if (useOpenGL && !DDHasMobileGluesSupport()) {
+        if (outError) *outError = DDJVMError(8, @"Đã chọn OpenGL nhưng thiếu libmobileglues.dylib hoặc ANGLE (libEGL/libGLESv2) trong Frameworks/.");
+        return NO;
+    }
+
+    // Set GL library env vars BEFORE SDL3 video init so SDL3 and LWJGL 3.4.3
+    // resolve the exact same absolute path (avoids "OpenGL library already loaded").
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL verboseVk = [ud boolForKey:DDPrefVerboseVulkan];
+    BOOL fastMath = [ud boolForKey:DDPrefMvkFastMath];
+    if (useOpenGL) {
+        DDWriteMobileGluesConfig(NO);
+        setenv("MG_DIR_PATH", DDMobileGluesDir().UTF8String, 1);
+        setenv("SDL_OPENGL_LIBRARY", mgPath.UTF8String, 1);
+        setenv("SDL_VIDEO_GL_DRIVER", mgPath.UTF8String, 1);
+    } else {
+        unsetenv("MG_DIR_PATH");
+        unsetenv("SDL_OPENGL_LIBRARY");
+        unsetenv("SDL_VIDEO_GL_DRIVER");
+    }
+
+    // Bootstrap SDL3 on the main thread before spawning JVM.
     if (!DDSDLBootstrap(YES)) {
         if (outError) *outError = DDJVMError(7, @"Không thể nạp/khởi tạo libSDL3.dylib. Xem tab Nhật ký để biết chi tiết.");
         return NO;
     }
 
-    NSString *mcDir = DDRealPath(DDMinecraftDir());
+    NSString *resolvedGameDir = gameDir.length ? gameDir : DDActiveGameDir();
+    DDEnsureGameDirLayout(resolvedGameDir);
+    NSString *mcDir = DDRealPath(resolvedGameDir);
     NSString *assetsDir = DDRealPath(DDAssetsDir());
     NSString *cacheDir = DDRealPath(DDCachesDir());
     NSString *lwjglCache = [cacheDir stringByAppendingPathComponent:@"lwjgl"];
@@ -421,36 +590,33 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     NSString *nettyCache = [cacheDir stringByAppendingPathComponent:@"netty"];
     NSString *tmpCache = [cacheDir stringByAppendingPathComponent:@"tmp"];
 
-    NSFileManager *fm = NSFileManager.defaultManager;
     for (NSString *d in @[ lwjglCache, jnaCache, nettyCache, tmpCache ]) {
         [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
     }
 
-    BOOL useOpenGL = [backend isEqualToString:@"opengl"];
-    NSString *mgPath = [fw stringByAppendingPathComponent:@"libmobileglues.dylib"];
-    if (useOpenGL && ![fm fileExistsAtPath:mgPath]) {
-        if (outError) *outError = DDJVMError(8, @"Đã chọn OpenGL nhưng thiếu libmobileglues.dylib trong Frameworks/.");
-        return NO;
-    }
+    DDSyncOptionsTxtForGameDir(mcDir, backend ?: @"vulkan", NO);
 
-    DDSyncOptionsTxt(mcDir, backend ?: @"vulkan");
-
-    // Heap clamping based on live os_proc_available_memory().
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    NSInteger reqMB = [ud integerForKey:DDPrefRamMB];
-    if (reqMB <= 0) reqMB = DDRecommendedMaxHeapMB();
+    // Backend-aware heap clamping using live os_proc_available_memory().
+    // ANGLE Metal retains OpenGL textures inside the app's own off-heap budget (~1.3-1.4 GB),
+    // so keep a larger safety reserve when OpenGL/MobileGlues is selected.
+    NSInteger reqMB = (overrideRamMB >= 512) ? overrideRamMB : [ud integerForKey:DDPrefRamMB];
+    if (reqMB <= 0) reqMB = DDRecommendedMaxHeapMBForBackend(backend);
     NSInteger availMB = DDAvailableMemoryMB();
+    NSInteger reserveMB = useOpenGL ? 1150 : 650;
     NSInteger xmx = reqMB;
-    if (availMB > 0 && xmx > availMB - 450) {
-        xmx = MAX(512, availMB - 450);
-        DDLogf(@"[JVM] Clamped -Xmx from %ldM to %ldM (available=%ldM)", (long)reqMB, (long)xmx, (long)availMB);
+    if (availMB > 0 && xmx > availMB - reserveMB) {
+        xmx = MAX(512, ((availMB - reserveMB) / 64) * 64);
+        DDLogf(@"[JVM] Clamped -Xmx from %ldM to %ldM for %@ (available=%ldM, reserve=%ldM)",
+               (long)reqMB, (long)xmx, useOpenGL ? @"OpenGL/ANGLE" : @"Vulkan", (long)availMB, (long)reserveMB);
     }
     NSInteger xms = MIN(512, xmx);
     NSInteger maxFps = UIScreen.mainScreen.maximumFramesPerSecond;
     if (maxFps < 30 || maxFps > 240) maxFps = 60;
 
+    // Release launcher-side caches before handing memory to HotSpot.
+    DDTrimMemoryCaches(YES);
+
     // Environment variables
-    BOOL verboseVk = [ud boolForKey:DDPrefVerboseVulkan];
     setenv("JAVA_HOME", javaHome.UTF8String, 1);
     setenv("HOME", DDBaseDataDir().UTF8String, 1);
     setenv("TMPDIR", tmpCache.UTF8String, 1);
@@ -459,17 +625,12 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     setenv("LD_LIBRARY_PATH", "", 1);
     setenv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", 1);
     setenv("SDL_ENABLE_SCREEN_KEYBOARD", "0", 1);
-    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 1);
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", fastMath ? "1" : "0", 1);
+    setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 1);
     setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 1);
     setenv("MVK_CONFIG_LOG_LEVEL", verboseVk ? "2" : "1", 1);
     setenv("VK_LAYER_PATH", "", 1);
-    if (useOpenGL) {
-        setenv("SDL_OPENGL_LIBRARY", mgPath.UTF8String, 1);
-        setenv("SDL_VIDEO_GL_DRIVER", mgPath.UTF8String, 1);
-    } else {
-        unsetenv("SDL_OPENGL_LIBRARY");
-        unsetenv("SDL_VIDEO_GL_DRIVER");
-    }
 
     if (chdir(mcDir.UTF8String) != 0) {
         DDLogf(@"[JVM] WARN: chdir(%@) failed", mcDir);
@@ -512,7 +673,9 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     [args addObject:@"-Djava.prefs.PreferencesFactory=java.util.prefs.FileSystemPreferencesFactory"];
     [args addObject:@"-Djava.awt.headless=true"];
     [args addObject:@"-Djava.net.preferIPv4Stack=true"];
-    [args addObject:@"-Dorg.lwjgl.util.Debug=true"];
+    if (verboseVk) {
+        [args addObject:@"-Dorg.lwjgl.util.Debug=true"];
+    }
     [args addObject:[NSString stringWithFormat:@"-DUIScreen.maximumFramesPerSecond=%ld", (long)maxFps]];
 
     // Writable extract paths for MC 26.2+ NativeLibrariesBootstrap + bundle search paths.
@@ -531,6 +694,12 @@ BOOL DDLaunchMinecraft(NSString *versionId,
     if (useOpenGL) {
         [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%@", mgPath]];
         [args addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengles.libname=%@", mgPath]];
+    }
+
+    // Extra modloader JVM arguments (e.g. Fabric).
+    NSArray *extraJvm = [ver[@"_dd_extra_jvm"] isKindOfClass:[NSArray class]] ? ver[@"_dd_extra_jvm"] : nil;
+    for (NSString *tok in extraJvm) {
+        if (tok.length) [args addObject:tok];
     }
 
     // User custom JVM args (filter known fatal flags on iOS 16.3 / JDK 25).
@@ -579,11 +748,10 @@ BOOL DDLaunchMinecraft(NSString *versionId,
 
     DDLogf(@"=== Launching Minecraft %@ (%@) ===", versionId, backend ?: @"vulkan");
     DDLogf(@"%@", DDDiagnosticsSummary());
-    DDLogf(@"[JVM] mainClass=%@ heap=%ldM/%ldM screen=%ldx%ld demo=%@ user=%@",
-           mainClass, (long)xms, (long)xmx, (long)gw, (long)gh,
+    DDLogf(@"[JVM] mainClass=%@ gameDir=%@ heap=%ldM/%ldM screen=%ldx%ld demo=%@ user=%@",
+           mainClass, mcDir, (long)xms, (long)xmx, (long)gw, (long)gh,
            acct.isDemo ? @"YES" : @"NO", acct.username);
 
-    // Deep-copy argv for JLI and apple_main re-entry (kept alive for JVM lifetime).
     int argc = (int)args.count;
     char **argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
     if (!argv) {
@@ -667,11 +835,18 @@ void DDRunJavaVersionProbe(void (^completion)(BOOL ok, NSString *summary)) {
             NSString *p = fw ? [fw stringByAppendingPathComponent:t[0]] : nil;
             allOk &= probeLib(t[0], p, t[1].length ? t[1] : nil);
         }
-        NSString *mg = fw ? [fw stringByAppendingPathComponent:@"libmobileglues.dylib"] : nil;
-        if (mg && [NSFileManager.defaultManager fileExistsAtPath:mg]) {
-            probeLib(@"libmobileglues.dylib (optional)", mg, @"glGetString");
-        } else {
-            [rep appendString:@"[INFO] libmobileglues.dylib not bundled (optional OpenGL fallback)\n"];
+        NSArray<NSArray<NSString *> *> *optTargets = @[
+            @[ @"libEGL.framework/libEGL", @"eglGetDisplay" ],
+            @[ @"libGLESv2.framework/libGLESv2", @"glGetString" ],
+            @[ @"libmobileglues.dylib", @"glGetString" ],
+        ];
+        for (NSArray<NSString *> *t in optTargets) {
+            NSString *p = fw ? [fw stringByAppendingPathComponent:t[0]] : nil;
+            if (p && [NSFileManager.defaultManager fileExistsAtPath:p]) {
+                probeLib([t[0] stringByAppendingString:@" (OpenGL)"], p, t[1]);
+            } else {
+                [rep appendFormat:@"[INFO] %@ not bundled\n", t[0]];
+            }
         }
         DDLogf(@"%@", rep);
         dispatch_async(dispatch_get_main_queue(), ^{

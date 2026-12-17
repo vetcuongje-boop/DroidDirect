@@ -1,5 +1,6 @@
 #import "dd_common.h"
 
+#import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -9,11 +10,18 @@
 #include <unistd.h>
 
 static const NSUInteger kDDMaxLogChars = 256 * 1024;
+static const NSUInteger kDDTrimmedLogChars = 64 * 1024;
+static const unsigned long long kDDMaxPrevLogBytes = 2ULL * 1024ULL * 1024ULL;
+static const NSUInteger kDDKeepPrevLogBytes = 512 * 1024;
+
 static dispatch_queue_t gLogQueue = nil;
 static NSMutableString *gLogBuffer = nil;
 static BOOL gNotifyScheduled = NO;
 static int gLogFileFd = -1;
 static BOOL gRedirectActive = NO;
+
+@implementation DDCrashAnalysis
+@end
 
 static void DDInitLogQueue(void) {
     static dispatch_once_t once;
@@ -21,6 +29,35 @@ static void DDInitLogQueue(void) {
         gLogQueue = dispatch_queue_create("vn.starling.droiddirect.log", DISPATCH_QUEUE_SERIAL);
         gLogBuffer = [NSMutableString stringWithCapacity:32768];
     });
+}
+
+BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, long long expectedSize) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs) return NO;
+    if (expectedSize > 0 && (long long)attrs.fileSize != expectedSize) return NO;
+    if (!expectedSha1.length) return attrs.fileSize > 0;
+
+    NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:path];
+    if (!stream) return NO;
+    [stream open];
+    CC_SHA1_CTX ctx;
+    CC_SHA1_Init(&ctx);
+    uint8_t buf[32768];
+    while (stream.hasBytesAvailable) {
+        NSInteger n = [stream read:buf maxLength:sizeof(buf)];
+        if (n < 0) { [stream close]; return NO; }
+        if (n == 0) break;
+        CC_SHA1_Update(&ctx, buf, (CC_LONG)n);
+    }
+    [stream close];
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1_Final(digest, &ctx);
+    char hex[CC_SHA1_DIGEST_LENGTH * 2 + 1];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) {
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    return [expectedSha1.lowercaseString isEqualToString:@(hex)];
 }
 
 NSString *DDRedactSensitiveText(NSString *text) {
@@ -34,7 +71,7 @@ NSString *DDRedactSensitiveText(NSString *text) {
                                                               options:0 error:nil];
         reArg = [NSRegularExpression regularExpressionWithPattern:@"(--accessToken\\s+)(\\S+)"
                                                           options:0 error:nil];
-        reJson = [NSRegularExpression regularExpressionWithPattern:@"(\"access_?[Tt]oken\"\\s*:\\s*\")([^\"]+)(\")"
+        reJson = [NSRegularExpression regularExpressionWithPattern:@"(\"(?:access|refresh)_?[Tt]oken\"\\s*:\\s*\")([^\"]+)(\")"
                                                            options:0 error:nil];
     });
     NSMutableString *m = [text mutableCopy];
@@ -124,6 +161,36 @@ void DDClearLogBuffer(void) {
     });
 }
 
+void DDTrimMemoryCaches(BOOL aggressive) {
+    [NSURLCache.sharedURLCache removeAllCachedResponses];
+    [DDContentManager.shared clearIconCache];
+    DDInitLogQueue();
+    dispatch_async(gLogQueue, ^{
+        NSUInteger keep = aggressive ? (kDDTrimmedLogChars / 2) : kDDTrimmedLogChars;
+        if (gLogBuffer.length > keep) {
+            [gLogBuffer deleteCharactersInRange:NSMakeRange(0, gLogBuffer.length - keep)];
+        }
+    });
+    DDLogf(@"[Mem] Trimmed URL/icon/log caches (aggressive=%@)", aggressive ? @"YES" : @"NO");
+}
+
+static void DDTrimFileTailIfLarge(NSString *path) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs || attrs.fileSize <= kDDMaxPrevLogBytes) return;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return;
+    unsigned long long offset = attrs.fileSize - kDDKeepPrevLogBytes;
+    [fh seekToFileOffset:offset];
+    NSData *tail = [fh readDataToEndOfFile];
+    [fh closeFile];
+    if (tail.length) {
+        NSMutableData *out = [NSMutableData dataWithData:[@"... [log truncated to last 512 KB] ...\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        [out appendData:tail];
+        [out writeToFile:path atomically:YES];
+    }
+}
+
 static void DDFlushLogAtExit(void) {
     fflush(stdout);
     fflush(stderr);
@@ -141,6 +208,7 @@ void DDStartStdioRedirect(NSString *logPath) {
         if ([fm fileExistsAtPath:logPath]) {
             [fm removeItemAtPath:prev error:nil];
             [fm moveItemAtPath:logPath toPath:prev error:nil];
+            DDTrimFileTailIfLarge(prev);
         }
         int fd = open(logPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
@@ -173,7 +241,6 @@ void DDStartStdioRedirect(NSString *logPath) {
                     break;
                 }
                 [pending appendBytes:buf length:(NSUInteger)n];
-                // Split on newline so sensitive tokens spanning reads are redacted cleanly.
                 const uint8_t *bytes = (const uint8_t *)pending.bytes;
                 NSUInteger len = pending.length;
                 NSUInteger lastNL = NSNotFound;
@@ -207,6 +274,115 @@ void DDStartStdioRedirect(NSString *logPath) {
     });
 }
 
+static NSString *DDExtractMatchingLine(NSString *text, NSString *needle) {
+    NSRange r = [text rangeOfString:needle options:NSCaseInsensitiveSearch | NSBackwardsSearch];
+    if (r.location == NSNotFound) return @"";
+    NSRange lineRange = [text lineRangeForRange:r];
+    NSString *line = [[text substringWithRange:lineRange] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (line.length > 220) line = [[line substringToIndex:220] stringByAppendingString:@"..."];
+    return line;
+}
+
+static DDCrashAnalysis *DDMakeCrash(NSString *code, NSString *title, NSString *suggestion,
+                                    NSString *excerpt, NSString *_Nullable fixKey, NSString *_Nullable fixLabel) {
+    DDCrashAnalysis *a = [[DDCrashAnalysis alloc] init];
+    a.code = code;
+    a.title = title;
+    a.suggestion = suggestion;
+    a.excerpt = excerpt ?: @"";
+    a.fixActionKey = fixKey;
+    a.fixActionLabel = fixLabel;
+    return a;
+}
+
+DDCrashAnalysis *_Nullable DDAnalyzeLogText(NSString *_Nullable logText) {
+    if (!logText.length) return nil;
+    // Focus on the last 96 KB where failures occur.
+    NSString *tail = (logText.length > 98304) ? [logText substringFromIndex:logText.length - 98304] : logText;
+
+    struct {
+        const char *needle;
+        const char *code;
+        const char *title;
+        const char *suggestion;
+        const char *fixKey;
+        const char *fixLabel;
+    } rules[] = {
+        { "OutOfMemoryError", "oom", "Hết RAM JVM (OutOfMemoryError)",
+          "Heap không đủ hoặc iOS hết bộ nhớ khả dụng. Hãy chuyển sang preset Siêu mượt và hạ Heap / tầm nhìn.",
+          "lower_ram", "Hạ RAM & Preset mượt" },
+        { "Could not reserve enough space", "reserve_oom", "Không cấp phát đủ Heap JVM",
+          "Giá trị -Xmx đang cao hơn RAM iOS cho phép. Nếu đang dùng OpenGL/MobileGlues, ANGLE chiếm thêm ~1.3 GB off-heap.",
+          "lower_ram", "Giảm -Xmx an toàn" },
+        { "shaderc_compile_options_set_max_id_bound", "old_shaderc", "libshaderc.dylib quá cũ",
+          "Minecraft 26.3 yêu cầu libshaderc v2026.4+. Hãy cài bản .tipa mới từ GitHub Actions 'Build iOS'.",
+          NULL, NULL },
+        { "OpenGL library already loaded", "gl_already_loaded", "Xung đột thư viện OpenGL giữa SDL3 & LWJGL",
+          "Chuyển tạm sang Vulkan/MoltenVK 1.4.2 hoặc mở lại app để SDL3 và LWJGL dùng chung libmobileglues.dylib.",
+          "switch_vulkan", "Đổi sang Vulkan" },
+        { "BackendCreationException", "backend_fail", "Không khởi tạo được backend đồ họa",
+          "Thử đổi giữa Vulkan (MoltenVK 1.4.2) và OpenGL (MobileGlues), hoặc xóa cache shader MobileGlues.",
+          "switch_vulkan", "Chuyển sang Vulkan" },
+        { "No context is current", "gl_no_ctx", "Mất ngữ cảnh OpenGL (thường do mod shader khi chạy Vulkan)",
+          "Mod Iris/Sodium yêu cầu OpenGL (MobileGlues). Hãy đổi backend sang OpenGL.",
+          "switch_opengl", "Chuyển sang OpenGL" },
+        { "GL_FRAMEBUFFER_INCOMPLETE", "mg_fbo", "Lỗi framebuffer MobileGlues",
+          "Tắt Ext Direct State Access và xóa cache GLSL cũ của MobileGlues.",
+          "clear_mg_cache", "Xóa cache MobileGlues" },
+        { "VK_ERROR_", "vk_err", "Lỗi Vulkan / MoltenVK",
+          "Thử tắt Fast Math MoltenVK, hoặc đổi sang OpenGL (MobileGlues) nếu shader gặp sự cố.",
+          "switch_opengl", "Thử OpenGL (MobileGlues)" },
+        { "libspirv-cross", "missing_spvc", "Thiếu hoặc lỗi libspirv-cross.dylib",
+          "Cần bản .tipa đầy đủ từ GitHub Actions 'Build iOS' (không dùng bản --ui-only).",
+          NULL, NULL },
+        { "UnsupportedClassVersionError", "java_ver", "Sai phiên bản Java",
+          "Minecraft 26.3 yêu cầu OpenJDK 25. Kiểm tra lại java-runtime trong gói .app.",
+          NULL, NULL },
+        { "NoClassDefFoundError", "missing_class", "Thiếu thư viện hoặc mod dependency",
+          "Nếu mới cài mod Fabric, hãy cài thêm Fabric API hoặc bấm Kiểm tra/Tải lại phiên bản.",
+          "reinstall_version", "Kiểm tra lại file game" },
+        { "UnsatisfiedLinkError", "unsatisfied_link", "Không nạp được thư viện native (.dylib)",
+          "Chạy 'Test dylib' trong tab Log để biết chính xác file nào thiếu hoặc chưa khớp iOS 16.3.",
+          NULL, NULL },
+        { "A fatal error has been detected by the Java Runtime Environment", "hs_err", "JVM gặp lỗi nghiêm trọng (SIGSEGV/SIGBUS)",
+          "Kiểm tra xem JIT đã bật chưa, tắt Fast Math / shader nặng, hoặc giảm RAM -Xmx.",
+          "lower_ram", "Áp dụng cấu hình an toàn" },
+        { "[FATAL NSException]", "nsexception", "Ứng dụng gặp ngoại lệ UIKit",
+          "Hãy chép log phiên trước để kiểm tra chi tiết stack trace.",
+          NULL, NULL },
+    };
+
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+        NSString *needle = @(rules[i].needle);
+        if ([tail rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return DDMakeCrash(@(rules[i].code),
+                               @(rules[i].title),
+                               @(rules[i].suggestion),
+                               DDExtractMatchingLine(tail, needle),
+                               rules[i].fixKey ? @(rules[i].fixKey) : nil,
+                               rules[i].fixLabel ? @(rules[i].fixLabel) : nil);
+        }
+    }
+
+    // Detect silent iOS Jetsam termination: JVM launched, never exited cleanly.
+    BOOL launched = ([tail rangeOfString:@"Invoking JLI_Launch"].location != NSNotFound);
+    BOOL exited = ([tail rangeOfString:@"JLI_Launch returned"].location != NSNotFound);
+    if (launched && !exited) {
+        BOOL sawLowMem = ([tail rangeOfString:@"LOW MEMORY warning"].location != NSNotFound);
+        return DDMakeCrash(@"jetsam",
+                           sawLowMem ? @"Phiên trước bị iOS Jetsam đóng (thiếu RAM)" : @"Phiên trước dừng đột ngột (có thể do Jetsam hoặc vuốt đóng)",
+                           @"Nếu game tự văng giữa chừng trên iPhone 4 GB RAM, hãy giảm -Xmx (<= 1152 MB với OpenGL hoặc <= 1408 MB với Vulkan) và dùng preset Siêu mượt.",
+                           DDExtractMatchingLine(tail, sawLowMem ? @"LOW MEMORY" : @"Invoking JLI_Launch"),
+                           @"lower_ram", @"Giảm RAM an toàn");
+    }
+    return nil;
+}
+
+DDCrashAnalysis *_Nullable DDAnalyzePreviousSessionCrash(void) {
+    NSString *prev = [NSString stringWithContentsOfFile:DDPrevLogPath() encoding:NSUTF8StringEncoding error:nil];
+    return DDAnalyzeLogText(prev);
+}
+
 static void DDUncaughtExceptionHandler(NSException *e) {
     NSString *dump = [NSString stringWithFormat:@"\n[FATAL NSException] %@: %@\n%@\n",
                       e.name, e.reason, [e.callStackSymbols componentsJoinedByString:@"\n"]];
@@ -224,6 +400,12 @@ static void DDUncaughtExceptionHandler(NSException *e) {
 void DDInstallRuntimeGuards(void) {
     NSSetUncaughtExceptionHandler(DDUncaughtExceptionHandler);
     (void)DDResolvConfPath();
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification *note) {
+        DDTrimMemoryCaches(DDJVMIsRunning());
+    }];
 }
 
 void DDRestoreJVMSignals(void) {

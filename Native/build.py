@@ -42,6 +42,7 @@ FRAMEWORKS = [
     "Security",
     "WebKit",
     "UniformTypeIdentifiers",
+    "GameController",
 ]
 
 FORBIDDEN_PPL_ENTITLEMENTS = (
@@ -291,6 +292,14 @@ def find_clang() -> Path:
         res = subprocess.run(["xcrun", "--sdk", "iphoneos", "--find", "clang"], capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip())
+    for luros_root in (
+        Path.home() / "Documents" / "com.fluoxetine.luros",
+        Path("/var/mobile/Documents/com.fluoxetine.luros"),
+    ):
+        if luros_root.is_dir():
+            hits = sorted(luros_root.glob("Toolchains/*/usr/bin/clang"))
+            if hits:
+                return hits[-1]
     found = shutil.which("clang")
     if found:
         return Path(found)
@@ -313,16 +322,20 @@ def find_ios_sdk(override: str | None = None) -> Path:
         Path.cwd().parent.parent,
         NATIVE_DIR.parent,
         NATIVE_DIR.parent.parent,
+        Path.home() / "Documents" / "com.fluoxetine.luros",
+        Path("/var/mobile/Documents/com.fluoxetine.luros"),
     ]
     candidates: list[Path] = []
     for r in roots:
         if r.is_dir():
             candidates.extend(r.glob("SDKs/iphoneos*.sdk"))
             candidates.extend(r.glob("SDKs/iphoneos*"))
+            candidates.extend(r.glob("SDKs/iPhoneOS*.sdk"))
+            candidates.extend(r.glob("SDKs/iPhoneOS*"))
     candidates = sorted({c for c in candidates if c.is_dir()})
     if not candidates:
         raise FileNotFoundError(
-            "iPhoneOS SDK not found (expected ../../SDKs/iphoneos*.sdk in Luros or Xcode iphoneos SDK on macOS)"
+            "iPhoneOS SDK not found (expected ~/Documents/com.fluoxetine.luros/SDKs/ or ../../SDKs/iphoneos*.sdk in Luros, or Xcode iphoneos SDK on macOS)"
         )
     chosen = str(candidates[-1]).removeprefix("/rootfs")
     return Path(chosen)
@@ -469,9 +482,40 @@ def overlay_natives_from_zip(archive: Path, fw_dir: Path) -> list[str]:
     return copied
 
 
-def make_info_plist(manifest: dict, bundle_id: str, app_name: str, sandboxed: bool) -> dict:
+def stage_app_icons(app_dir: Path) -> list[str]:
+    """Copy/resize Native/resources/AppIcon.png into standard iOS icon slots."""
+    src = NATIVE_DIR / "resources" / "AppIcon.png"
+    if not src.is_file():
+        return []
+    sips = shutil.which("sips")
+    slots = [
+        ("AppIcon60x60@2x.png", 120),
+        ("AppIcon60x60@3x.png", 180),
+        ("AppIcon76x76@2x.png", 152),
+        ("AppIcon83.5x83.5@2x.png", 167),
+        ("AppIcon1024x1024.png", 1024),
+    ]
+    if sips and sys.platform == "darwin" and not is_ios_host():
+        names: list[str] = []
+        for fname, px in slots:
+            dst = app_dir / fname
+            subprocess.run(
+                [sips, "-z", str(px), str(px), "-s", "format", "png", str(src), "--out", str(dst)],
+                check=True,
+                capture_output=True,
+            )
+            names.append(fname)
+        print(f"[stage] Generated {len(names)} resized AppIcon PNGs via sips")
+        return ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5", "AppIcon1024x1024"]
+    shutil.copy2(src, app_dir / "AppIcon.png")
+    print("[stage] Copied AppIcon.png directly (sips unavailable)")
+    return ["AppIcon.png"]
+
+
+def make_info_plist(manifest: dict, bundle_id: str, app_name: str, sandboxed: bool, icon_files: list[str] | None = None) -> dict:
     app = manifest["app"]
-    return {
+    icons = icon_files if icon_files is not None else ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"]
+    plist: dict = {
         "CFBundleDevelopmentRegion": "vi",
         "CFBundleDisplayName": app_name,
         "CFBundleExecutable": app_name,
@@ -493,6 +537,27 @@ def make_info_plist(manifest: dict, bundle_id: str, app_name: str, sandboxed: bo
         "UIFileSharingEnabled": True,
         "LSSupportsOpeningDocumentsInPlace": True,
         "LSApplicationQueriesSchemes": ["apple-magnifier", "filza"],
+        "CFBundleURLTypes": [
+            {
+                "CFBundleTypeRole": "Editor",
+                "CFBundleURLName": bundle_id,
+                "CFBundleURLSchemes": ["droiddirect"],
+            }
+        ],
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeName": "Minecraft Mod JAR",
+                "CFBundleTypeRole": "Viewer",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["com.sun.java-archive"],
+            },
+            {
+                "CFBundleTypeName": "Minecraft Resource or Shader Pack",
+                "CFBundleTypeRole": "Viewer",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["public.zip-archive"],
+            },
+        ],
         "UISupportedInterfaceOrientations": [
             "UIInterfaceOrientationLandscapeLeft",
             "UIInterfaceOrientationLandscapeRight",
@@ -511,6 +576,11 @@ def make_info_plist(manifest: dict, bundle_id: str, app_name: str, sandboxed: bo
             "NSAllowsLocalNetworking": True,
         },
     }
+    if icons:
+        icon_dict = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icons, "UIPrerenderedIcon": True}}
+        plist["CFBundleIcons"] = icon_dict
+        plist["CFBundleIcons~ipad"] = icon_dict
+    return plist
 
 
 def sign_bundle(app_dir: Path, exe_name: str, entitlements_path: Path, no_sign: bool = False) -> str:
@@ -669,8 +739,9 @@ def main(argv: list[str] | None = None) -> int:
     app_dir.mkdir(parents=True, exist_ok=True)
     fw_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Info.plist & entitlements
-    plist_data = make_info_plist(manifest, bundle_id, app_name, sandboxed)
+    # 1. App icons, Info.plist & entitlements
+    icon_files = stage_app_icons(app_dir)
+    plist_data = make_info_plist(manifest, bundle_id, app_name, sandboxed, icon_files=icon_files)
     (app_dir / "Info.plist").write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=False))
     (app_dir / "PkgInfo").write_bytes(b"APPL????")
     notice = REPO_ROOT / "NOTICE"
@@ -712,9 +783,11 @@ def main(argv: list[str] | None = None) -> int:
             fmt = item["format"]
             if fmt == "file":
                 dst = fw_dir / item["dest_file"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(cached, dst)
-                os.chmod(dst, 0o755)
-                if item.get("install_name"):
+                is_exec = item.get("executable", True)
+                os.chmod(dst, 0o755 if is_exec else 0o644)
+                if is_exec and item.get("install_name"):
                     set_install_name(dst, item["install_name"])
             elif fmt == "zip_dylibs":
                 copied = overlay_natives_from_zip(cached, fw_dir)

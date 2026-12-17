@@ -1,6 +1,5 @@
 #import "dd_common.h"
 
-#import <CommonCrypto/CommonDigest.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -11,6 +10,28 @@ static NSString *const kDDDL = @"vn.starling.droiddirect.downloader";
 
 static NSError *DDDLError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:kDDDL code:code userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"Download failed" }];
+}
+
+static BOOL DDIsAllowedDownloadHost(NSString *host) {
+    if (!host.length) return NO;
+    NSString *h = host.lowercaseString;
+    NSArray<NSString *> *exact = @[
+        @"piston-meta.mojang.com",
+        @"piston-data.mojang.com",
+        @"launchermeta.mojang.com",
+        @"launcher.mojang.com",
+        @"libraries.minecraft.net",
+        @"resources.download.minecraft.net",
+        @"maven.fabricmc.net",
+        @"meta.fabricmc.net",
+        @"cdn.modrinth.com",
+        @"api.modrinth.com",
+        @"repo1.maven.org",
+    ];
+    for (NSString *a in exact) {
+        if ([h isEqualToString:a] || [h hasSuffix:[@"." stringByAppendingString:a]]) return YES;
+    }
+    return NO;
 }
 
 BOOL DDShouldIncludeMojangLibrary(NSDictionary *lib) {
@@ -43,52 +64,26 @@ BOOL DDShouldIncludeMojangLibrary(NSDictionary *lib) {
     return allowed;
 }
 
-static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, long long expectedSize) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
-    if (!attrs) return NO;
-    if (expectedSize > 0 && (long long)attrs.fileSize != expectedSize) return NO;
-    if (!expectedSha1.length) return attrs.fileSize > 0;
-
-    NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:path];
-    if (!stream) return NO;
-    [stream open];
-    CC_SHA1_CTX ctx;
-    CC_SHA1_Init(&ctx);
-    uint8_t buf[32768];
-    while (stream.hasBytesAvailable) {
-        NSInteger n = [stream read:buf maxLength:sizeof(buf)];
-        if (n < 0) { [stream close]; return NO; }
-        if (n == 0) break;
-        CC_SHA1_Update(&ctx, buf, (CC_LONG)n);
-    }
-    [stream close];
-    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1_Final(digest, &ctx);
-    char hex[CC_SHA1_DIGEST_LENGTH * 2 + 1];
-    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) {
-        snprintf(hex + i * 2, 3, "%02x", digest[i]);
-    }
-    return [expectedSha1.lowercaseString isEqualToString:@(hex)];
-}
-
 @implementation DDVersionEntry
 @end
 
-@interface DDDownloadItem : NSObject
-@property (nonatomic, copy) NSString *url;
-@property (nonatomic, copy) NSString *dest;
-@property (nonatomic, copy, nullable) NSString *sha1;
-@property (nonatomic, assign) long long size;
-@property (nonatomic, copy) NSString *label;
+@implementation DDDownloadSpec
 @end
-@implementation DDDownloadItem
+
+@interface DDAtomicCounter : NSObject
+- (long long)add:(long long)delta;
+- (long long)value;
+@end
+@implementation DDAtomicCounter {
+    _Atomic long long _val;
+}
+- (long long)add:(long long)delta { return atomic_fetch_add(&_val, delta) + delta; }
+- (long long)value { return atomic_load(&_val); }
 @end
 
 @interface DDDownloader ()
 @property (nonatomic, assign, readwrite) BOOL isInstalling;
 @property (nonatomic, strong) NSURLSession *session;
-@property (nonatomic, strong) NSOperationQueue *queue;
 @property (nonatomic, strong) NSMutableArray<NSURLSessionTask *> *activeTasks;
 @end
 
@@ -111,13 +106,16 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
     if (self) {
         _lock = OS_UNFAIR_LOCK_INIT;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-        cfg.HTTPMaximumConnectionsPerHost = 6;
+        // Thousands of small asset objects (1-50 KB) are round-trip bound; 16 concurrent
+        // connections per host cuts fresh install times dramatically.
+        cfg.HTTPMaximumConnectionsPerHost = 16;
         cfg.timeoutIntervalForRequest = 45;
         cfg.timeoutIntervalForResource = 300;
         cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        cfg.HTTPAdditionalHeaders = @{
+            @"User-Agent": [NSString stringWithFormat:@"DroidDirect/%s (iOS; +https://github.com/vetcuongje-boop/DroidDirect)", DD_APP_VERSION],
+        };
         _session = [NSURLSession sessionWithConfiguration:cfg];
-        _queue = [[NSOperationQueue alloc] init];
-        _queue.maxConcurrentOperationCount = 6;
         _activeTasks = [NSMutableArray array];
     }
     return self;
@@ -160,7 +158,6 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
 
 - (void)cancelCurrentInstall {
     atomic_store(&_cancelled, true);
-    [self.queue cancelAllOperations];
     os_unfair_lock_lock(&_lock);
     NSArray<NSURLSessionTask *> *tasks = [self.activeTasks copy];
     [self.activeTasks removeAllObjects];
@@ -170,20 +167,20 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
     }
 }
 
-- (void)downloadOne:(DDDownloadItem *)item
+- (void)downloadOne:(DDDownloadSpec *)item
             attempt:(int)attempt
-         completion:(void (^)(NSError *_Nullable))completion {
+         completion:(void (^)(NSError *_Nullable err, long long downloadedBytes))completion {
     if (atomic_load(&_cancelled)) {
-        completion(DDDLError(NSUserCancelledError, @"Đã hủy tải."));
+        completion(DDDLError(NSUserCancelledError, @"Đã hủy tải."), 0);
         return;
     }
     if (DDVerifyFileSHA1(item.dest, item.sha1, item.size)) {
-        completion(nil);
+        completion(nil, 0);
         return;
     }
     NSURL *url = [NSURL URLWithString:item.url];
-    if (!url) {
-        completion(DDDLError(2, [NSString stringWithFormat:@"URL không hợp lệ: %@", item.url]));
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !DDIsAllowedDownloadHost(url.host)) {
+        completion(DDDLError(2, [NSString stringWithFormat:@"URL/domain không được phép: %@", item.url]), 0);
         return;
     }
     NSString *dir = item.dest.stringByDeletingLastPathComponent;
@@ -196,7 +193,7 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
         os_unfair_lock_unlock(&self->_lock);
 
         if (atomic_load(&self->_cancelled)) {
-            completion(DDDLError(NSUserCancelledError, @"Đã hủy tải."));
+            completion(DDDLError(NSUserCancelledError, @"Đã hủy tải."), 0);
             return;
         }
         NSInteger status = [(NSHTTPURLResponse *)resp statusCode];
@@ -211,9 +208,10 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
             NSError *mvErr = nil;
             if ([fm moveItemAtPath:location.path toPath:part error:&mvErr]) {
                 if (DDVerifyFileSHA1(part, item.sha1, item.size)) {
+                    long long bytes = (long long)[fm attributesOfItemAtPath:part error:nil].fileSize;
                     [fm removeItemAtPath:item.dest error:nil];
                     if ([fm moveItemAtPath:part toPath:item.dest error:&mvErr]) {
-                        completion(nil);
+                        completion(nil, bytes);
                         return;
                     }
                     fail = mvErr;
@@ -226,18 +224,110 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
             }
         }
         if (attempt < 3 && !atomic_load(&self->_cancelled)) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(attempt * 800 * NSEC_PER_MSEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(attempt * 700 * NSEC_PER_MSEC)),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 [self downloadOne:item attempt:attempt + 1 completion:completion];
             });
             return;
         }
-        completion(fail ?: DDDLError(4, [NSString stringWithFormat:@"Tải thất bại: %@", item.label]));
+        completion(fail ?: DDDLError(4, [NSString stringWithFormat:@"Tải thất bại: %@", item.label]), 0);
     }];
     os_unfair_lock_lock(&_lock);
     [self.activeTasks addObject:task];
     os_unfair_lock_unlock(&_lock);
     [task resume];
+}
+
+- (void)runStage:(NSArray<DDDownloadSpec *> *)items
+     concurrency:(NSInteger)concurrency
+        baseFrac:(float)baseFrac
+        spanFrac:(float)spanFrac
+          prefix:(NSString *)prefix
+      startClock:(double)startClock
+      bytesAccum:(DDAtomicCounter *)bytesAccum
+        progress:(void (^)(float, NSString *))progress
+      completion:(void (^)(NSError *_Nullable))completion {
+    NSInteger total = (NSInteger)items.count;
+    if (total == 0) { completion(nil); return; }
+    NSInteger workers = MAX(1, MIN(16, concurrency));
+
+    DDAtomicCounter *done = [[DDAtomicCounter alloc] init];
+    __block NSError *firstErr = nil;
+    __block double lastEmit = 0;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(workers);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (DDDownloadSpec *it in items) {
+            if (atomic_load(&self->_cancelled)) break;
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (atomic_load(&self->_cancelled)) {
+                dispatch_semaphore_signal(sem);
+                break;
+            }
+            dispatch_group_enter(group);
+            [self downloadOne:it attempt:1 completion:^(NSError *dErr, long long gotBytes) {
+                if (dErr) {
+                    os_unfair_lock_lock(&self->_lock);
+                    if (!firstErr) firstErr = dErr;
+                    os_unfair_lock_unlock(&self->_lock);
+                    atomic_store(&self->_cancelled, true);
+                } else {
+                    if (gotBytes > 0) [bytesAccum add:gotBytes];
+                    long long cur = [done add:1];
+                    double now = CFAbsoluteTimeGetCurrent();
+                    BOOL shouldEmit = NO;
+                    os_unfair_lock_lock(&self->_lock);
+                    if (cur == total || now - lastEmit > 0.14) {
+                        lastEmit = now;
+                        shouldEmit = YES;
+                    }
+                    os_unfair_lock_unlock(&self->_lock);
+                    if (shouldEmit) {
+                        float frac = baseFrac + spanFrac * ((float)cur / (float)total);
+                        long long totalB = [bytesAccum value];
+                        double elapsed = MAX(0.25, now - startClock);
+                        double mbps = (totalB / (1024.0 * 1024.0)) / elapsed;
+                        NSString *speed = (totalB > 0) ? [NSString stringWithFormat:@" · %.1f MB/s", mbps] : @"";
+                        if (progress) {
+                            progress(frac, [NSString stringWithFormat:@"%@ %lld/%ld%@ · %@",
+                                            prefix, cur, (long)total, speed, it.label]);
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(sem);
+                dispatch_group_leave(group);
+            }];
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        if (firstErr) completion(firstErr);
+        else if (atomic_load(&self->_cancelled)) completion(DDDLError(NSUserCancelledError, @"Đã hủy tải."));
+        else completion(nil);
+    });
+}
+
+- (void)downloadBatch:(NSArray<DDDownloadSpec *> *)specs
+          concurrency:(NSInteger)concurrency
+             progress:(void (^)(float, NSString *))progress
+           completion:(void (^)(NSError *_Nullable))completion {
+    if (self.isInstalling) {
+        if (completion) completion(DDDLError(1, @"Đang có tiến trình tải khác."));
+        return;
+    }
+    atomic_store(&_cancelled, false);
+    dispatch_async(dispatch_get_main_queue(), ^{ self.isInstalling = YES; });
+    double t0 = CFAbsoluteTimeGetCurrent();
+    DDAtomicCounter *bytes = [[DDAtomicCounter alloc] init];
+
+    [self runStage:specs concurrency:concurrency baseFrac:0.0f spanFrac:1.0f prefix:@"Đang tải"
+        startClock:t0 bytesAccum:bytes progress:^(float f, NSString *s) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (progress) progress(f, s); });
+    } completion:^(NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.isInstalling = NO;
+            if (completion) completion(err);
+        });
+    }];
 }
 
 - (void)installVersion:(DDVersionEntry *)entry
@@ -252,9 +342,7 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
     dispatch_async(dispatch_get_main_queue(), ^{ self.isInstalling = YES; });
 
     void (^report)(float, NSString *) = ^(float f, NSString *s) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (progress) progress(f, s);
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (progress) progress(f, s); });
     };
     void (^finish)(NSError *) = ^(NSError *e) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -263,17 +351,21 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
         });
     };
 
-    DDLogf(@"[DL] Installing Minecraft %@...", entry.versionId);
+    DDLogf(@"[DL] Installing Minecraft %@ (8 lib / 16 asset workers)...", entry.versionId);
     report(0.01f, [NSString stringWithFormat:@"Đang tải metadata %@...", entry.versionId]);
 
-    DDDownloadItem *metaItem = [[DDDownloadItem alloc] init];
+    DDDownloadSpec *metaItem = [[DDDownloadSpec alloc] init];
     metaItem.url = entry.url;
     metaItem.dest = DDVersionJsonPath(entry.versionId);
     metaItem.sha1 = entry.sha1;
     metaItem.size = 0;
     metaItem.label = [entry.versionId stringByAppendingString:@".json"];
 
-    [self downloadOne:metaItem attempt:1 completion:^(NSError *metaErr) {
+    double startClock = CFAbsoluteTimeGetCurrent();
+    DDAtomicCounter *bytesAccum = [[DDAtomicCounter alloc] init];
+
+    [self downloadOne:metaItem attempt:1 completion:^(NSError *metaErr, long long b1) {
+        [bytesAccum add:b1];
         if (metaErr) { finish(metaErr); return; }
         NSData *jData = [NSData dataWithContentsOfFile:metaItem.dest];
         NSDictionary *ver = jData ? [NSJSONSerialization JSONObjectWithData:jData options:0 error:nil] : nil;
@@ -287,7 +379,7 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
         NSString *idxPath = [DDAssetsDir() stringByAppendingPathComponent:
                              [NSString stringWithFormat:@"indexes/%@.json", idxId ?: @"default"]];
 
-        DDDownloadItem *idxItem = [[DDDownloadItem alloc] init];
+        DDDownloadSpec *idxItem = [[DDDownloadSpec alloc] init];
         idxItem.url = idxUrl;
         idxItem.dest = idxPath;
         idxItem.sha1 = assetIdx[@"sha1"];
@@ -295,24 +387,24 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
         idxItem.label = [NSString stringWithFormat:@"assets/%@.json", idxId];
 
         report(0.03f, @"Đang tải danh sách tài nguyên (assetIndex)...");
-        [self downloadOne:idxItem attempt:1 completion:^(NSError *idxErr) {
+        [self downloadOne:idxItem attempt:1 completion:^(NSError *idxErr, long long b2) {
+            [bytesAccum add:b2];
             if (idxErr) { finish(idxErr); return; }
 
-            NSMutableArray<DDDownloadItem *> *items = [NSMutableArray array];
+            NSMutableArray<DDDownloadSpec *> *libItems = [NSMutableArray array];
+            NSMutableArray<DDDownloadSpec *> *assetItems = [NSMutableArray array];
 
-            // Client JAR
             NSDictionary *client = ver[@"downloads"][@"client"];
             if (client[@"url"]) {
-                DDDownloadItem *c = [[DDDownloadItem alloc] init];
+                DDDownloadSpec *c = [[DDDownloadSpec alloc] init];
                 c.url = client[@"url"];
                 c.dest = DDVersionJarPath(entry.versionId);
                 c.sha1 = client[@"sha1"];
                 c.size = [client[@"size"] longLongValue];
                 c.label = [entry.versionId stringByAppendingString:@".jar"];
-                [items addObject:c];
+                [libItems addObject:c];
             }
 
-            // Libraries (filtered for iOS + no native classifiers / text2speech / java-objc-bridge)
             for (NSDictionary *lib in ver[@"libraries"]) {
                 if (!DDShouldIncludeMojangLibrary(lib)) continue;
                 NSDictionary *art = lib[@"downloads"][@"artifact"];
@@ -320,16 +412,15 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
                 NSString *url = art[@"url"];
                 NSString *rel = art[@"path"];
                 if (!url.length || !rel.length) continue;
-                DDDownloadItem *li = [[DDDownloadItem alloc] init];
+                DDDownloadSpec *li = [[DDDownloadSpec alloc] init];
                 li.url = url;
                 li.dest = [DDLibrariesDir() stringByAppendingPathComponent:rel];
                 li.sha1 = art[@"sha1"];
                 li.size = [art[@"size"] longLongValue];
                 li.label = rel.lastPathComponent;
-                [items addObject:li];
+                [libItems addObject:li];
             }
 
-            // Assets (deduplicated by SHA-1)
             NSData *aData = [NSData dataWithContentsOfFile:idxPath];
             NSDictionary *aJson = aData ? [NSJSONSerialization JSONObjectWithData:aData options:0 error:nil] : nil;
             NSDictionary *objects = aJson[@"objects"];
@@ -341,68 +432,41 @@ static BOOL DDVerifyFileSHA1(NSString *path, NSString *_Nullable expectedSha1, l
                     if (hash.length < 4 || [seen containsObject:hash]) continue;
                     [seen addObject:hash];
                     NSString *prefix = [hash substringToIndex:2];
-                    DDDownloadItem *ai = [[DDDownloadItem alloc] init];
+                    DDDownloadSpec *ai = [[DDDownloadSpec alloc] init];
                     ai.url = [NSString stringWithFormat:@"%@/%@/%@", kResourcesBase, prefix, hash];
                     ai.dest = [DDAssetsDir() stringByAppendingPathComponent:
                                [NSString stringWithFormat:@"objects/%@/%@", prefix, hash]];
                     ai.sha1 = hash;
                     ai.size = [obj[@"size"] longLongValue];
                     ai.label = key.lastPathComponent;
-                    [items addObject:ai];
+                    [assetItems addObject:ai];
                 }
             }
 
-            NSInteger total = (NSInteger)items.count;
-            DDLogf(@"[DL] Queued %ld files (client + libraries + assets)", (long)total);
-            if (total == 0) { finish(nil); return; }
+            DDLogf(@"[DL] Queued %lu libs/client + %lu shared assets",
+                   (unsigned long)libItems.count, (unsigned long)assetItems.count);
 
-            __block atomic_int done = 0;
-            __block NSError *firstErr = nil;
-            __block double lastEmit = 0;
-            dispatch_group_t group = dispatch_group_create();
-            dispatch_semaphore_t sem = dispatch_semaphore_create(6);
-
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                for (DDDownloadItem *it in items) {
-                    if (atomic_load(&self->_cancelled)) break;
-                    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-                    if (atomic_load(&self->_cancelled)) {
-                        dispatch_semaphore_signal(sem);
-                        break;
+            [self runStage:libItems concurrency:8 baseFrac:0.04f spanFrac:0.28f prefix:@"Thư viện"
+                startClock:startClock bytesAccum:bytesAccum progress:report completion:^(NSError *libErr) {
+                if (libErr) {
+                    DDLogf(@"[DL] Library stage failed: %@", libErr.localizedDescription);
+                    finish(libErr);
+                    return;
+                }
+                [self runStage:assetItems concurrency:16 baseFrac:0.32f spanFrac:0.68f prefix:@"Tài nguyên"
+                    startClock:startClock bytesAccum:bytesAccum progress:report completion:^(NSError *assetErr) {
+                    if (assetErr) {
+                        DDLogf(@"[DL] Asset stage failed: %@", assetErr.localizedDescription);
+                        finish(assetErr);
+                        return;
                     }
-                    dispatch_group_enter(group);
-                    [self downloadOne:it attempt:1 completion:^(NSError *dErr) {
-                        if (dErr) {
-                            os_unfair_lock_lock(&self->_lock);
-                            if (!firstErr) firstErr = dErr;
-                            os_unfair_lock_unlock(&self->_lock);
-                            atomic_store(&self->_cancelled, true);
-                        } else {
-                            int cur = atomic_fetch_add(&done, 1) + 1;
-                            double now = CFAbsoluteTimeGetCurrent();
-                            if (cur == total || now - lastEmit > 0.12) {
-                                lastEmit = now;
-                                float frac = 0.04f + 0.96f * ((float)cur / (float)total);
-                                report(frac, [NSString stringWithFormat:@"Đang tải %d/%ld · %@", cur, (long)total, it.label]);
-                            }
-                        }
-                        dispatch_semaphore_signal(sem);
-                        dispatch_group_leave(group);
-                    }];
-                }
-                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-                if (firstErr) {
-                    DDLogf(@"[DL] Install aborted: %@", firstErr.localizedDescription);
-                    finish(firstErr);
-                } else if (atomic_load(&self->_cancelled)) {
-                    DDLogf(@"[DL] Install cancelled by user");
-                    finish(DDDLError(NSUserCancelledError, @"Đã hủy tải."));
-                } else {
-                    DDLogf(@"[DL] Installed Minecraft %@ (%ld files verified)", entry.versionId, (long)total);
-                    report(1.0f, [NSString stringWithFormat:@"Đã cài xong Minecraft %@", entry.versionId]);
+                    double elapsed = CFAbsoluteTimeGetCurrent() - startClock;
+                    double mb = [bytesAccum value] / (1024.0 * 1024.0);
+                    DDLogf(@"[DL] Installed Minecraft %@ (%.1f MB downloaded in %.1fs)", entry.versionId, mb, elapsed);
+                    report(1.0f, [NSString stringWithFormat:@"Đã cài xong Minecraft %@ (%.1fs)", entry.versionId, elapsed]);
                     finish(nil);
-                }
-            });
+                }];
+            }];
         }];
     }];
 }
