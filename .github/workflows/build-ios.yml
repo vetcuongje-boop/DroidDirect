@@ -1,0 +1,145 @@
+name: Build iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build mode (full builds shaderc/spirv-cross + .tipa; fast builds UI/JRE-only .tipa)"
+        type: choice
+        default: full
+        options:
+          - full
+          - ui-only
+      shaderc_ref:
+        description: "google/shaderc tag or branch"
+        type: string
+        default: v2026.4
+  push:
+    branches: [main]
+    paths:
+      - "Native/**"
+      - "Scripts/**"
+      - ".github/workflows/build-ios.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Native/**"
+      - "Scripts/**"
+      - "tests/**"
+      - ".github/workflows/build-ios.yml"
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          brew install cmake ninja ldid
+
+      - name: Set up JDK 25 (for compiling & verifying shims)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Run Python build tests & verify both shim emitters on JDK 25
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 Native/make_shims.py -o /tmp/shims-javac.jar
+          python3 Native/make_shims.py --pure-python -o /tmp/shims-py.jar
+          cat <<'EOF' > /tmp/VerifyShims.java
+          import ca.weblite.objc.*;
+          import com.mojang.text2speech.*;
+          public class VerifyShims {
+            public static void main(String[] args) {
+              Client c = Client.getInstance();
+              Proxy p = c.sendProxy("NSObject", "alloc");
+              if (p.sendProxy("init") != p) throw new AssertionError("sendProxy");
+              if (p.send("foo", 1, "a") != null) throw new AssertionError("send");
+              if (p.sendRaw("bar") != null) throw new AssertionError("sendRaw");
+              if (p.sendInt("baz") != 0) throw new AssertionError("sendInt");
+              Narrator n = Narrator.getNarrator();
+              n.say("hi", true);
+              n.say("hi", false, 1.0f);
+              n.clear();
+              n.destroy();
+              if (n.active()) throw new AssertionError("active");
+              if (OperatingSystem.values().length != 4) throw new AssertionError("os");
+              if (OperatingSystem.valueOf("UNSUPPORTED") != OperatingSystem.UNSUPPORTED) throw new AssertionError("unsupported");
+              if (new Narrator.InitializeException("x").getMessage() == null) throw new AssertionError("ex");
+              System.out.println("Shims OK: os=" + OperatingSystem.get());
+            }
+          }
+          EOF
+          javac -cp /tmp/shims-javac.jar -d /tmp /tmp/VerifyShims.java
+          java -Xverify:all -cp /tmp:/tmp/shims-javac.jar VerifyShims
+          java -Xverify:all -cp /tmp:/tmp/shims-py.jar VerifyShims
+
+      - name: Cache built iOS shader natives
+        if: ${{ inputs.mode != 'ui-only' }}
+        id: natives-cache
+        uses: actions/cache@v4
+        with:
+          path: Native/natives
+          key: ios-arm64-natives-v1-${{ inputs.shaderc_ref || 'v2026.4' }}-${{ hashFiles('Scripts/build_missing_natives.sh') }}
+
+      - name: Build libshaderc.dylib & libspirv-cross.dylib (iOS arm64)
+        if: ${{ inputs.mode != 'ui-only' && steps.natives-cache.outputs.cache-hit != 'true' }}
+        env:
+          SHADERC_REF: ${{ inputs.shaderc_ref || 'v2026.4' }}
+        run: |
+          chmod +x Scripts/build_missing_natives.sh
+          Scripts/build_missing_natives.sh Native/natives
+
+      - name: Package Luros natives archive
+        if: ${{ inputs.mode != 'ui-only' }}
+        run: |
+          mkdir -p dist
+          (cd Native/natives && zip -qry "$GITHUB_WORKSPACE/dist/droiddirect-natives-ios-arm64.zip" *.dylib)
+          ls -lh dist/
+
+      - name: Cache upstream pinned runtimes
+        if: ${{ inputs.mode != 'ui-only' }}
+        uses: actions/cache@v4
+        with:
+          path: Native/.cache
+          key: ios-arm64-runtime-cache-${{ hashFiles('Native/runtime_manifest.json') }}
+
+      - name: Build DroidDirect Native (.tipa — TrollStore unsandboxed)
+        run: |
+          mkdir -p dist
+          FLAGS="--trollstore --format tipa"
+          if [ "${{ inputs.mode }}" = "ui-only" ]; then
+            FLAGS="$FLAGS --ui-only"
+          fi
+          python3 Native/build.py $FLAGS -o dist/DroidDirect-Native-trollstore.tipa
+
+      - name: Build DroidDirect Native (.tipa — Sandboxed TrollStore)
+        run: |
+          FLAGS="--sandboxed --format tipa"
+          if [ "${{ inputs.mode }}" = "ui-only" ]; then
+            FLAGS="$FLAGS --ui-only"
+          fi
+          python3 Native/build.py $FLAGS -o dist/DroidDirect-Native-sandboxed.tipa
+
+      - name: Inspect built binary with lipo & otool
+        run: |
+          lipo -info Native/build/DroidDirect.app/DroidDirect
+          otool -l Native/build/DroidDirect.app/DroidDirect | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS"
+          ldid -e Native/build/DroidDirect.app/DroidDirect
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: droiddirect-native-ios-${{ inputs.mode || 'full' }}
+          path: dist/*
+          if-no-files-found: error

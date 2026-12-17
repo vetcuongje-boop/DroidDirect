@@ -1,0 +1,33 @@
+# Build outputs
+*.ipa
+*.tipa
+*.deb
+*.xcarchive
+*.dSYM/
+dist/
+build/
+out/
+Payload/
+Native/build/
+Native/dist/
+Native/.cache/
+Native/natives/
+Native/DroidDirectShims.jar
+
+# Runtime / downloaded caches
+.cache/
+runtime-cache/
+java-runtime/
+Frameworks/
+*.part
+*.tmp
+*.log
+
+# Python / OS / IDE
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+._*
+.vscode/
+.idea/

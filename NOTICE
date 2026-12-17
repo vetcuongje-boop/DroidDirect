@@ -1,0 +1,44 @@
+DroidDirect Native — Third-Party Notices & Attributions
+=======================================================
+
+DroidDirect Native is an original native iOS Minecraft Java Edition launcher
+evolved from vetcuongje-boop/horizon-pocket-edition-ios (HorizonDroid/Native,
+commit 029fcada9710515324518569bfdbcdc661fad499), licensed under GNU GPL-3.0-or-later.
+
+The launcher does not redistribute proprietary Mojang/Microsoft assets. Game
+binaries, libraries, and assets are downloaded directly from Mojang's official
+endpoints by the user.
+
+This repository references and (during user/CI builds) downloads separate
+upstream runtime binaries, each retaining its own license:
+
+1. OpenJDK 25 (iOS arm64 build)
+   - Source: https://github.com/Raymon82777/angelauramc-openjdk-build
+   - License: GPL-2.0-only WITH Classpath-exception-2.0
+
+2. SDL3 (3.4.x iOS arm64) & LWJGL 3.4.3 iOS arm64 natives
+   - Prebuilt distribution: https://github.com/FlameLaunchers/FlameLauncher-SDL3
+   - Upstream SDL3: Zlib license
+   - Upstream LWJGL 3: BSD-3-Clause license (includes libffi under MIT)
+
+3. MoltenVK (v1.4.2)
+   - Source: https://github.com/KhronosGroup/MoltenVK
+   - License: Apache-2.0
+
+4. shaderc (v2026.4) & SPIRV-Cross (built in CI / Scripts/build_missing_natives.sh)
+   - Sources: https://github.com/google/shaderc, https://github.com/KhronosGroup/SPIRV-Cross
+   - License: Apache-2.0 (includes glslang under BSD/Apache/MIT and SPIRV-Tools under Apache-2.0)
+
+5. OpenAL Soft, FreeType, and LWJGL VMA iOS arm64 dylibs
+   - Prebuilt distribution: https://github.com/AngelAuraMC/Amethyst-iOS (GPL-3.0)
+   - OpenAL Soft: LGPL-2.0-or-later
+   - FreeType: FreeType License (FTL) / GPL-2.0-or-later
+   - LWJGL VMA: BSD-3-Clause / VulkanMemoryAllocator (MIT)
+
+6. Optional MobileGlues (OpenGL fallback backend)
+   - Source: https://github.com/MobileGL-Dev/MobileGlues
+   - License: LGPL-2.1-only
+
+7. Design & compatibility references (no code copied)
+   - Amethyst-iOS / PojavLauncher_iOS (GPL-3.0) — iOS TrollStore JIT & JLI patterns
+   - ZalithLauncher 2 — Material 3 dark surface color palette inspiration

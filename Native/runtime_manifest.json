@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "app": {
+    "name": "DroidDirect",
+    "bundle_id": "vn.starling.droiddirect03",
+    "version": "1.5.0",
+    "build": "150",
+    "min_ios": "16.0",
+    "default_mc_version": "26.3"
+  },
+  "jre25": {
+    "name": "jre25-ios-aarch64.zip",
+    "description": "OpenJDK 25.0.5 iOS arm64 JRE (min iOS 12.0)",
+    "url": "https://github.com/Raymon82777/angelauramc-openjdk-build/releases/download/jre25-ios-upcallstub-20261030/jre25-ios-aarch64.zip",
+    "size": 24450900,
+    "sha256": "e6d1179deebcca9f1d68a3d231e074c58030f03ed357be8ca819407253fbd7fd",
+    "format": "zip",
+    "dest": "java-runtime",
+    "license": "GPL-2.0-with-classpath-exception"
+  },
+  "frameworks": [
+    {
+      "id": "sdl3",
+      "name": "libSDL3-ios-arm64.dylib",
+      "description": "Patched SDL3 3.4.16 for iOS embedded UIKit hosting (min iOS 14.0)",
+      "url": "https://github.com/FlameLaunchers/FlameLauncher-SDL3/releases/download/sdl3-v3.4.16-3/libSDL3-ios-arm64.dylib",
+      "sha256": "0d854eb04f3e9e027c93c7ddc4d8c3f3424c1d6408a05d4aaaf33d41f86e5a82",
+      "format": "file",
+      "dest_file": "libSDL3.dylib",
+      "install_name": "@rpath/libSDL3.dylib",
+      "required": true,
+      "license": "Zlib"
+    },
+    {
+      "id": "lwjgl343",
+      "name": "lwjgl-ios-arm64.zip",
+      "description": "LWJGL 3.4.3 iOS arm64 core/opengl/stb/tinyfd dylibs (min iOS 14.0)",
+      "url": "https://github.com/FlameLaunchers/FlameLauncher-SDL3/releases/download/lwjgl-v3.4.3-1/lwjgl-ios-arm64.zip",
+      "sha256": "817f4abbcf3385720b7de07eab25377ac9af832ec8266ec02e73843359660224",
+      "format": "zip_dylibs",
+      "expected_files": [
+        "liblwjgl.dylib",
+        "liblwjgl_opengl.dylib",
+        "liblwjgl_stb.dylib"
+      ],
+      "required": true,
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "moltenvk",
+      "name": "MoltenVK-ios.tar",
+      "description": "MoltenVK v1.4.2 iOS arm64 (Vulkan 1.4, min iOS 15.0)",
+      "url": "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar",
+      "size": 34535424,
+      "sha256": "b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1",
+      "format": "tar_member",
+      "member_suffix": "dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK",
+      "dest_file": "libMoltenVK.dylib",
+      "install_name": "@rpath/libMoltenVK.dylib",
+      "required": true,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "openal",
+      "name": "libopenal.dylib",
+      "description": "OpenAL Soft iOS arm64 (min iOS 10.0, Amethyst-iOS f98c4133)",
+      "url": "https://raw.githubusercontent.com/AngelAuraMC/Amethyst-iOS/f98c4133c72d39e06ceac42b57cc4477c52105fc/Natives/resources/Frameworks/libopenal.dylib",
+      "size": 4112728,
+      "sha256": "bbb2ae66e1e8bb05d6ba7e5253abbeafd8b65d195b066ebba8ea28db0530416a",
+      "format": "file",
+      "dest_file": "libopenal.dylib",
+      "install_name": "@rpath/libopenal.dylib",
+      "required": true,
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "id": "freetype",
+      "name": "libfreetype.dylib",
+      "description": "FreeType iOS arm64 (min iOS 14.0, Amethyst-iOS f98c4133)",
+      "url": "https://raw.githubusercontent.com/AngelAuraMC/Amethyst-iOS/f98c4133c72d39e06ceac42b57cc4477c52105fc/Natives/resources/Frameworks/libfreetype.dylib",
+      "size": 2203520,
+      "sha256": "b751c0ef410848fa20ddfe0ea6d2a86fbee5f664623f1ea44771a4d61f63ae61",
+      "format": "file",
+      "dest_file": "libfreetype.dylib",
+      "install_name": "@rpath/libfreetype.dylib",
+      "required": true,
+      "license": "FTL/GPL-2.0-or-later"
+    },
+    {
+      "id": "lwjgl_vma",
+      "name": "liblwjgl_vma.dylib",
+      "description": "LWJGL VulkanMemoryAllocator iOS arm64 (min iOS 14.0, Amethyst-iOS f98c4133)",
+      "url": "https://raw.githubusercontent.com/AngelAuraMC/Amethyst-iOS/f98c4133c72d39e06ceac42b57cc4477c52105fc/Natives/resources/Frameworks/liblwjgl_vma.dylib",
+      "size": 180992,
+      "sha256": "f1ad4302fde68459ceafd6ad64192d39c775a5b6042afd3f227b36016629568a",
+      "format": "file",
+      "dest_file": "liblwjgl_vma.dylib",
+      "install_name": "@rpath/liblwjgl_vma.dylib",
+      "required": true,
+      "license": "BSD-3-Clause"
+    }
+  ],
+  "built_natives": {
+    "required_vulkan": [
+      {
+        "file": "libshaderc.dylib",
+        "source": "google/shaderc v2026.4",
+        "required_symbols": [
+          "_shaderc_compile_options_initialize",
+          "_shaderc_compile_options_set_max_id_bound",
+          "_shaderc_compile_into_spv"
+        ],
+        "note": "Do NOT substitute older Amethyst/Pojav libshaderc.dylib (missing shaderc_compile_options_set_max_id_bound)."
+      },
+      {
+        "file": "libspirv-cross.dylib",
+        "source": "KhronosGroup/SPIRV-Cross (spirv-cross-c-shared)",
+        "required_symbols": [
+          "_spvc_context_create",
+          "_spvc_context_parse_spirv"
+        ],
+        "note": "Required unconditionally by Minecraft 26.2+ NativeLibrariesBootstrap."
+      }
+    ],
+    "optional": [
+      {
+        "file": "libmobileglues.dylib",
+        "source": "MobileGL-Dev/MobileGlues",
+        "note": "Optional OpenGL fallback backend for Minecraft 26.3."
+      }
+    ]
+  }
+}
